@@ -1,0 +1,473 @@
+// ============ Configuración (la clave "publishable" es pública por diseño; la seguridad la dan el login y las reglas RLS) ============
+const SUPABASE_URL = 'https://rxanzqktjnfgfjbutuhj.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_gWQN1KMc8FdNRElSLz_7_Q_wFeVetuu';
+
+const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const MESES = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC'];
+const GRUPOS = [
+  { id: 'INGRESO', titulo: 'Ingresos' },
+  { id: 'FIJO', titulo: 'Fijos' },
+  { id: 'TARJETA', titulo: 'Tarjetas' },
+  { id: 'VARIABLE', titulo: 'Variables' },
+];
+
+const state = {
+  user: null, rol: null,
+  anios: [], anio: null,
+  conceptos: [], montos: new Map(), meses: new Map(),
+  colapsados: new Set(),
+};
+const esAdmin = () => state.rol === 'admin';
+const $ = s => document.querySelector(s);
+
+// ============ Utilidades ============
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === 'class') e.className = v;
+    else if (k === 'value') e.value = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (v === true) e.setAttribute(k, '');
+    else if (v !== false && v != null) e.setAttribute(k, v);
+  }
+  for (const k of kids.flat()) {
+    if (k == null || k === false) continue;
+    e.append(k.nodeType ? k : document.createTextNode(String(k)));
+  }
+  return e;
+}
+const nf = new Intl.NumberFormat('es-AR', { maximumFractionDigits: 0 });
+const fmt = n => (n == null || Number.isNaN(n)) ? '' : (Math.round(n) === 0 ? '–' : nf.format(n));
+const signCls = n => (n > 0 ? 'pos' : n < 0 ? 'neg' : '');
+
+let toastT;
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 3500);
+}
+function fail(e) { console.error(e); toast('Error: ' + (e.message || e)); }
+
+async function fetchAll(make) {
+  let out = [], from = 0; const step = 1000;
+  for (;;) {
+    const { data, error } = await make().range(from, from + step - 1);
+    if (error) throw error;
+    out = out.concat(data);
+    if (data.length < step) break;
+    from += step;
+  }
+  return out;
+}
+
+// ============ Diálogos ============
+function modal(title, body, buttons) {
+  const d = $('#dlg');
+  d.replaceChildren(
+    el('h2', {}, title), body,
+    el('div', { class: 'acts' }, buttons.map(b =>
+      el('button', { class: 'btn ' + (b.kind || ''), type: 'button', onclick: async () => {
+        if (b.keepOpen) { await b.run(); return; }
+        const r = b.run ? await b.run() : undefined;
+        if (r !== false) d.close();
+      } }, b.text))),
+  );
+  if (!d.open) d.showModal();
+  const first = d.querySelector('input,select');
+  if (first) first.focus();
+}
+const closeModal = () => $('#dlg').close();
+function field(label, input) { return el('div', { class: 'field' }, el('label', {}, label), input); }
+
+function askNumber(title, value, onSave, hint) {
+  const inp = el('input', { type: 'number', step: 'any', inputmode: 'decimal', value: value ?? '' });
+  modal(title, el('div', {}, field('Valor', inp), hint ? el('div', { class: 'hint' }, hint) : null), [
+    { text: 'Cancelar' },
+    { text: 'Guardar', kind: 'pri', run: async () => {
+      if (inp.value === '') { toast('Ingresá un valor'); return false; }
+      await onSave(parseFloat(inp.value));
+    } },
+  ]);
+}
+
+// ============ Datos ============
+async function iniciar() {
+  const { data: { session } } = await sb.auth.getSession();
+  if (!session) return renderLogin();
+  state.user = session.user;
+  const { data, error } = await sb.from('roles').select('rol').eq('user_id', state.user.id).maybeSingle();
+  if (error || !data) {
+    $('#app').replaceChildren(el('div', { class: 'center' }, 'Tu usuario no tiene acceso asignado.', el('br'),
+      el('button', { class: 'btn', onclick: salir }, 'Salir')));
+    return;
+  }
+  state.rol = data.rol;
+  await cargarAnios();
+  await cargarAnio(state.anio);
+}
+
+async function cargarAnios() {
+  const rows = await fetchAll(() => sb.from('meses').select('anio').order('anio'));
+  state.anios = [...new Set(rows.map(r => r.anio))];
+  const guardado = parseInt(localStorage.getItem('anio') || '', 10);
+  if (!state.anio) state.anio = state.anios.includes(guardado) ? guardado : state.anios[state.anios.length - 1];
+}
+
+async function cargarAnio(anio) {
+  try {
+    state.anio = anio;
+    try { localStorage.setItem('anio', String(anio)); } catch (_) { /* sin storage */ }
+    const [cs, ms, mes] = await Promise.all([
+      fetchAll(() => sb.from('conceptos').select('*').eq('archivado', false).order('orden')),
+      fetchAll(() => sb.from('montos').select('*').eq('anio', anio)),
+      fetchAll(() => sb.from('meses').select('*').eq('anio', anio)),
+    ]);
+    state.conceptos = cs;
+    state.montos = new Map(ms.map(m => [m.concepto_id + '|' + m.mes, m]));
+    state.meses = new Map(mes.map(m => [m.mes, m]));
+    render();
+  } catch (e) { fail(e); }
+}
+const recargar = () => cargarAnio(state.anio);
+
+// ============ Cálculos ============
+function val(cid, mes) {
+  const m = state.montos.get(cid + '|' + mes);
+  if (!m) return null;
+  return m.monto_real != null ? +m.monto_real : +m.monto_proyectado;
+}
+const deGrupo = g => state.conceptos.filter(c => c.grupo === g);
+const sumGrupo = (g, mes) => deGrupo(g).reduce((s, c) => s + (val(c.id, mes) || 0), 0);
+function impGanancias(mes) {
+  const sueldo = state.conceptos.find(c => c.grupo === 'INGRESO' && c.nombre.trim().toUpperCase() === 'SUELDO');
+  const base = sueldo ? (val(sueldo.id, mes) || 0) : 0;
+  const pct = +(state.meses.get(mes)?.pct_ganancias || 0);
+  return -base * pct;
+}
+const ingresos = mes => sumGrupo('INGRESO', mes) + impGanancias(mes);
+const gastos = mes => sumGrupo('FIJO', mes) + sumGrupo('TARJETA', mes) + sumGrupo('VARIABLE', mes);
+const saldo = mes => ingresos(mes) - gastos(mes);
+function saldoUsd(mes) {
+  const c = +(state.meses.get(mes)?.cotizacion_venta || 0);
+  return c > 0 ? saldo(mes) / c : null;
+}
+const rango = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+
+// ============ Vistas ============
+function renderLogin() {
+  const email = el('input', { type: 'email', autocomplete: 'username', required: true });
+  const pass = el('input', { type: 'password', autocomplete: 'current-password', required: true });
+  const form = el('form', { class: 'login', onsubmit: async ev => {
+    ev.preventDefault();
+    const { error } = await sb.auth.signInWithPassword({ email: email.value.trim(), password: pass.value });
+    if (error) return toast('No se pudo ingresar: ' + error.message);
+    iniciar();
+  } },
+    el('h1', {}, 'Finanzas'),
+    field('Email', email), field('Contraseña', pass),
+    el('div', { class: 'acts' }, el('button', { class: 'btn pri', type: 'submit' }, 'Ingresar')));
+  $('#app').replaceChildren(form);
+}
+async function salir() { await sb.auth.signOut(); state.user = null; state.rol = null; state.anio = null; renderLogin(); }
+
+function render() {
+  const app = $('#app');
+  const selAnio = el('select', { onchange: ev => cargarAnio(parseInt(ev.target.value, 10)) },
+    state.anios.map(a => el('option', { value: a, selected: a === state.anio }, a)));
+  const bar = el('div', { class: 'bar' },
+    el('h1', {}, 'Finanzas'), selAnio,
+    esAdmin() ? el('button', { class: 'btn', onclick: nuevoAnio }, '+ Año') : null,
+    el('span', { class: 'badge' }, esAdmin() ? 'Admin' : 'Solo lectura'),
+    el('button', { class: 'btn', onclick: salir }, 'Salir'));
+  app.replaceChildren(bar, el('div', { class: 'wrap' }, tabla()));
+}
+
+function tabla() {
+  const admin = esAdmin();
+  const M = rango(1, 12);
+  const thead = el('thead', {}, el('tr', {},
+    el('th', { class: 'name' }, 'Concepto'), M.map(m => el('th', {}, MESES[m - 1])), el('th', {}, 'Total')));
+  const body = el('tbody');
+
+  const fila = (label, fn, o = {}) => {
+    const vals = M.map(fn);
+    const total = o.total === false ? null : vals.reduce((s, v) => s + (v || 0), 0);
+    const tr = el('tr', { class: o.cls || '' },
+      el('td', { class: 'name' }, label),
+      M.map((m, i) => {
+        const v = vals[i];
+        const txt = o.render ? o.render(v, m) : fmt(v);
+        const td = el('td', { class: 'cell ' + (o.cellCls ? o.cellCls(v, m) : '') + (o.onCell ? ' edit' : '') }, txt);
+        if (o.onCell) td.addEventListener('click', () => o.onCell(m));
+        return td;
+      }),
+      el('td', { class: 'tot ' + (o.signed ? signCls(total) : '') }, total == null ? '' : fmt(total)));
+    return tr;
+  };
+
+  // --- Resumen ---
+  body.append(
+    fila('SALDO', saldo, { cls: 'sum', cellCls: v => signCls(v), signed: true }),
+    fila('SALDO USD', saldoUsd, { cls: 'sum', cellCls: v => signCls(v), signed: true }),
+    fila('INGRESOS', ingresos, { cls: 'sum' }),
+    fila('GASTOS', gastos, { cls: 'sum' }),
+  );
+  // --- Cotización / cierre ---
+  body.append(
+    fila('COTIZ. OFICIAL VENTA', m => state.meses.get(m)?.cotizacion_venta ?? null, {
+      cls: 'meta', total: false,
+      render: v => (v == null ? '' : nf.format(+v)),
+      onCell: admin ? m => {
+        const mes = state.meses.get(m);
+        if (mes?.cerrado) return toast('Mes cerrado: reabrilo (🔓) para cambiar la cotización');
+        askNumber(`Cotización ${MESES[m - 1]} ${state.anio}`, mes?.cotizacion_venta, v => guardarMes(m, { cotizacion_venta: v }),
+          'Dólar oficial, cotización de venta.');
+      } : null,
+    }),
+  );
+  body.append(el('tr', { class: 'meta' },
+    el('td', { class: 'name' }, 'CIERRE DEL MES'),
+    M.map(m => {
+      const c = state.meses.get(m)?.cerrado;
+      const td = el('td', { class: 'cell' }, el('span', { class: admin ? 'lock' : '' }, c ? '🔒' : '🔓'));
+      if (admin) td.addEventListener('click', () => guardarMes(m, { cerrado: !c }));
+      return td;
+    }), el('td', { class: 'tot' })));
+
+  // --- Grupos ---
+  for (const g of GRUPOS) {
+    const cs = deGrupo(g.id);
+    const colapsado = state.colapsados.has(g.id);
+    const head = el('tr', { class: 'grp' },
+      el('td', { class: 'name' },
+        el('span', { class: 'caret', onclick: () => { colapsado ? state.colapsados.delete(g.id) : state.colapsados.add(g.id); render(); } }, colapsado ? '▸' : '▾'),
+        g.titulo,
+        admin ? el('button', { class: 'btn small', style: 'margin-left:8px', onclick: () => agregarConcepto(g.id) }, '+ concepto') : null),
+      M.map(m => el('td', {}, fmt(g.id === 'INGRESO' ? ingresos(m) : sumGrupo(g.id, m)))),
+      el('td', { class: 'tot' }, fmt(M.reduce((s, m) => s + (g.id === 'INGRESO' ? ingresos(m) : sumGrupo(g.id, m)), 0))));
+    body.append(head);
+    if (colapsado) continue;
+
+    if (g.id === 'TARJETA') {
+      const nombres = [...new Set(cs.map(c => c.tarjeta || '(sin tarjeta)'))];
+      for (const t of nombres) {
+        const items = cs.filter(c => (c.tarjeta || '(sin tarjeta)') === t);
+        body.append(el('tr', { class: 'sub' },
+          el('td', { class: 'name' }, t),
+          M.map(m => el('td', {}, fmt(items.reduce((s, c) => s + (val(c.id, m) || 0), 0)))),
+          el('td', { class: 'tot' }, fmt(M.reduce((s, m) => s + items.reduce((a, c) => a + (val(c.id, m) || 0), 0), 0)))));
+        items.forEach(c => body.append(filaConcepto(c)));
+      }
+    } else {
+      cs.forEach(c => body.append(filaConcepto(c)));
+    }
+    if (g.id === 'INGRESO') {
+      body.append(
+        fila('% ganancias', m => state.meses.get(m)?.pct_ganancias ?? null, {
+          cls: 'meta', total: false,
+          render: v => (v == null ? '' : Math.round(v * 100) + '%'),
+          onCell: admin ? m => askNumber(`% ganancias ${MESES[m - 1]} ${state.anio}`,
+            Math.round((state.meses.get(m)?.pct_ganancias || 0) * 100), v => guardarMes(m, { pct_ganancias: v / 100 }),
+            'Escribí el porcentaje, por ejemplo 24 para 24%. Se aplica sobre el SUELDO.') : null,
+        }),
+        fila('Imp. ganancias', impGanancias, { cls: 'meta' }),
+      );
+    }
+  }
+  return el('table', {}, thead, body);
+}
+
+function filaConcepto(c) {
+  const admin = esAdmin();
+  const M = rango(1, 12);
+  let total = 0;
+  const celdas = M.map(m => {
+    const mm = state.montos.get(c.id + '|' + m);
+    const v = val(c.id, m);
+    total += v || 0;
+    const cls = 'cell ' + (mm ? (mm.monto_real != null ? 'real' : 'proy') : '') + (admin ? ' edit' : '');
+    const td = el('td', { class: cls }, fmt(v));
+    if (admin) td.addEventListener('click', () => editarCelda(c, m));
+    return td;
+  });
+  return el('tr', {},
+    el('td', { class: 'name indent', title: c.nombre },
+      el('span', { class: admin ? 'lnk' : '', onclick: admin ? () => editarConcepto(c) : null }, c.nombre)),
+    celdas, el('td', { class: 'tot' }, fmt(total)));
+}
+
+// ============ Acciones (solo admin; la base de datos lo vuelve a verificar) ============
+async function guardarMes(mes, cambios) {
+  try {
+    const { error } = await sb.from('meses').update(cambios).eq('anio', state.anio).eq('mes', mes);
+    if (error) throw error;
+    await recargar();
+  } catch (e) { fail(e); }
+}
+
+function editarCelda(c, mes) {
+  const m = state.montos.get(c.id + '|' + mes);
+  const inP = el('input', { type: 'number', step: 'any', inputmode: 'decimal', value: m ? m.monto_proyectado : '' });
+  const inR = el('input', { type: 'number', step: 'any', inputmode: 'decimal', value: m && m.monto_real != null ? m.monto_real : '' });
+  const sel = el('select', {}, ['proyectado', 'confirmado', 'pagado'].map(x =>
+    el('option', { value: x, selected: (m ? m.estado : 'proyectado') === x }, x)));
+  const chk = el('input', { type: 'checkbox' });
+  const aviso = mes < 12 ? el('label', { class: 'check' }, chk, 'Aplicar el proyectado a los meses siguientes de ' + state.anio) : null;
+  modal(`${c.nombre} · ${MESES[mes - 1]} ${state.anio}`,
+    el('div', {}, field('Proyectado', inP), field('Real (opcional)', inR), field('Estado', sel), aviso,
+      el('div', { class: 'hint' }, 'Si cargás un real, la grilla muestra el real.')),
+    [
+      { text: 'Cancelar' },
+      m ? { text: 'Vaciar', kind: 'danger', run: async () => {
+        const { error } = await sb.from('montos').delete().eq('id', m.id);
+        if (error) { fail(error); return false; }
+        await recargar();
+      } } : null,
+      { text: 'Guardar', kind: 'pri', run: async () => {
+        const P = inP.value === '' ? 0 : parseFloat(inP.value);
+        const R = inR.value === '' ? null : parseFloat(inR.value);
+        const filas = [{ concepto_id: c.id, anio: state.anio, mes, monto_proyectado: P, monto_real: R, estado: sel.value }];
+        if (chk.checked) {
+          for (const mm of rango(mes + 1, 12)) {
+            const ex = state.montos.get(c.id + '|' + mm);
+            filas.push({ concepto_id: c.id, anio: state.anio, mes: mm, monto_proyectado: P,
+              monto_real: ex ? ex.monto_real : null, estado: ex ? ex.estado : 'proyectado' });
+          }
+        }
+        const { error } = await sb.from('montos').upsert(filas, { onConflict: 'concepto_id,anio,mes' });
+        if (error) { fail(error); return false; }
+        await recargar();
+      } },
+    ].filter(Boolean));
+}
+
+function agregarConcepto(grupo) {
+  const nombre = el('input', { type: 'text', placeholder: 'Ej: Gimnasio' });
+  const tarjetas = [...new Set(deGrupo('TARJETA').map(c => c.tarjeta).filter(Boolean))];
+  const tarjeta = el('input', { type: 'text', list: 'tarjetas', placeholder: 'Ej: VISA SANTANDER NICO' });
+  const dl = el('datalist', { id: 'tarjetas' }, tarjetas.map(t => el('option', { value: t })));
+  const monto = el('input', { type: 'number', step: 'any', inputmode: 'decimal', placeholder: '0' });
+  const desde = el('select', {}, rango(1, 12).map(m => el('option', { value: m }, MESES[m - 1])));
+  const hasta = el('select', {}, rango(1, 12).map(m => el('option', { value: m, selected: m === 12 }, MESES[m - 1])));
+  const titulo = GRUPOS.find(g => g.id === grupo).titulo;
+  modal('Nuevo concepto · ' + titulo, el('div', {},
+    field('Nombre', nombre),
+    grupo === 'TARJETA' ? field('Tarjeta', tarjeta) : null, dl,
+    field('Monto mensual', monto),
+    el('div', { class: 'row2' }, field('Desde', desde), field('Hasta', hasta)),
+    el('div', { class: 'hint' }, 'Se carga como proyectado en los meses elegidos de ' + state.anio + '. Después podés editar cada mes.')),
+    [
+      { text: 'Cancelar' },
+      { text: 'Agregar', kind: 'pri', run: async () => {
+        const n = nombre.value.trim();
+        if (!n) { toast('Escribí un nombre'); return false; }
+        if (grupo === 'TARJETA' && !tarjeta.value.trim()) { toast('Indicá la tarjeta'); return false; }
+        const d = parseInt(desde.value, 10), h = parseInt(hasta.value, 10);
+        if (h < d) { toast('"Hasta" no puede ser anterior a "Desde"'); return false; }
+        const orden = Math.max(0, ...deGrupo(grupo).map(c => c.orden)) + 1;
+        const { data, error } = await sb.from('conceptos')
+          .insert({ grupo, nombre: n, tarjeta: grupo === 'TARJETA' ? tarjeta.value.trim() : null, orden }).select().single();
+        if (error) { fail(error); return false; }
+        const P = monto.value === '' ? 0 : parseFloat(monto.value);
+        const filas = rango(d, h).map(mes => ({ concepto_id: data.id, anio: state.anio, mes, monto_proyectado: P, estado: 'proyectado' }));
+        const r = await sb.from('montos').insert(filas);
+        if (r.error) { fail(r.error); return false; }
+        await recargar();
+      } },
+    ]);
+}
+
+function editarConcepto(c) {
+  const nombre = el('input', { type: 'text', value: c.nombre });
+  const tarjeta = el('input', { type: 'text', value: c.tarjeta || '' });
+  const hermanos = state.conceptos.filter(x => x.grupo === c.grupo && (x.tarjeta || '') === (c.tarjeta || ''));
+  const idx = hermanos.findIndex(x => x.id === c.id);
+  const mover = async dir => {
+    const otro = hermanos[idx + dir];
+    if (!otro) return toast('Ya está en el extremo');
+    const a = await sb.from('conceptos').update({ orden: otro.orden }).eq('id', c.id);
+    const b = await sb.from('conceptos').update({ orden: c.orden }).eq('id', otro.id);
+    if (a.error || b.error) return fail(a.error || b.error);
+    closeModal(); await recargar();
+  };
+  modal('Editar concepto', el('div', {},
+    field('Nombre', nombre), c.grupo === 'TARJETA' ? field('Tarjeta', tarjeta) : null,
+    el('div', { class: 'row2' },
+      el('button', { class: 'btn', type: 'button', onclick: () => mover(-1) }, '▲ Subir'),
+      el('button', { class: 'btn', type: 'button', onclick: () => mover(1) }, '▼ Bajar'))),
+    [
+      { text: 'Cerrar' },
+      { text: 'Eliminar…', kind: 'danger', keepOpen: true, run: async () => eliminarConcepto(c) },
+      { text: 'Guardar', kind: 'pri', run: async () => {
+        const n = nombre.value.trim();
+        if (!n) { toast('El nombre no puede quedar vacío'); return false; }
+        const upd = { nombre: n };
+        if (c.grupo === 'TARJETA') upd.tarjeta = tarjeta.value.trim() || null;
+        const { error } = await sb.from('conceptos').update(upd).eq('id', c.id);
+        if (error) { fail(error); return false; }
+        await recargar();
+      } },
+    ]);
+}
+
+function eliminarConcepto(c) {
+  const mesSel = el('select', {}, rango(1, 12).map(m => el('option', { value: m }, MESES[m - 1])));
+  const r1 = el('input', { type: 'radio', name: 'modo', value: 'desde', checked: true });
+  const r2 = el('input', { type: 'radio', name: 'modo', value: 'todo' });
+  const conf = el('input', { type: 'text', placeholder: 'Escribí BORRAR para confirmar' });
+  modal('Eliminar ' + c.nombre, el('div', {},
+    el('label', { class: 'check' }, r1, 'Quitar desde un mes en adelante (conserva el historial)'),
+    field('Desde el mes (de ' + state.anio + ')', mesSel),
+    el('label', { class: 'check' }, r2, 'Borrar por completo (también lo ya registrado)'),
+    conf),
+    [
+      { text: 'Cancelar' },
+      { text: 'Eliminar', kind: 'danger', run: async () => {
+        if (r2.checked) {
+          if (conf.value.trim().toUpperCase() !== 'BORRAR') { toast('Escribí BORRAR para confirmar'); return false; }
+          const { error } = await sb.from('conceptos').delete().eq('id', c.id);
+          if (error) { fail(error); return false; }
+        } else {
+          const m = parseInt(mesSel.value, 10);
+          const q1 = await sb.from('montos').delete().eq('concepto_id', c.id).eq('anio', state.anio).gte('mes', m);
+          const q2 = await sb.from('montos').delete().eq('concepto_id', c.id).gt('anio', state.anio);
+          if (q1.error || q2.error) { fail(q1.error || q2.error); return false; }
+          const { count } = await sb.from('montos').select('id', { count: 'exact', head: true }).eq('concepto_id', c.id);
+          if (!count) await sb.from('conceptos').update({ archivado: true }).eq('id', c.id);
+        }
+        closeModal(); await recargar();
+      } },
+    ]);
+}
+
+function nuevoAnio() {
+  const ult = Math.max(...state.anios);
+  const nuevo = ult + 1;
+  const copiar = el('input', { type: 'checkbox', checked: true });
+  modal('Nuevo año ' + nuevo,
+    el('div', {}, el('label', { class: 'check' }, copiar, `Copiar los montos de ${state.anio} como proyectado`),
+      el('div', { class: 'hint' }, 'La cotización de cada mes arranca con la del último mes de ' + ult + ' y queda abierta para ajustar.')),
+    [{ text: 'Cancelar' }, { text: 'Crear', kind: 'pri', run: async () => {
+      const { data: dic } = await sb.from('meses').select('cotizacion_venta').eq('anio', ult).eq('mes', 12).maybeSingle();
+      const meses = rango(1, 12).map(mes => ({ anio: nuevo, mes, cotizacion_venta: dic?.cotizacion_venta ?? null, pct_ganancias: 0, cerrado: false }));
+      const a = await sb.from('meses').insert(meses);
+      if (a.error) { fail(a.error); return false; }
+      if (copiar.checked) {
+        const filas = [];
+        for (const c of state.conceptos) for (const mes of rango(1, 12)) {
+          const v = val(c.id, mes);
+          if (v != null) filas.push({ concepto_id: c.id, anio: nuevo, mes, monto_proyectado: v, estado: 'proyectado' });
+        }
+        if (filas.length) {
+          const b = await sb.from('montos').insert(filas);
+          if (b.error) { fail(b.error); return false; }
+        }
+      }
+      state.anios.push(nuevo);
+      await cargarAnio(nuevo);
+    } }]);
+}
+
+// ============ Arranque ============
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+iniciar().catch(fail);
