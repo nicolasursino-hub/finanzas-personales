@@ -60,3 +60,39 @@ tr.s2 td,tr.s2 td.name{font-size:15px}
 tr.s3 td,tr.s3 td.name{font-size:12px}
 .vista{font-size:12px;font-weight:600;color:var(--acc)}
 tr.meta td.real{color:var(--ink);font-weight:600}
+
+/* Saldos */
+.saldos{padding:10px 12px;max-width:980px;margin:0 auto}
+.ctrl{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+.ctrl select{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:12px}
+.card h3{font-size:15px;margin:0 0 8px}
+.mut{color:var(--mut);font-weight:400}
+.warn{color:var(--neg);font-size:12px}
+.tscroll{overflow:auto}
+table.mini{min-width:0;width:100%}
+table.mini th,table.mini td{padding:4px 8px}
+table.mini .l{text-align:left}
+table.mini td.c{text-align:center}
+table.mini tr.tot td{font-weight:700;border-top:2px solid var(--line)}
+table.mini tr.ini td{background:var(--sum);font-weight:600}
+table.cal tr.ing td{color:var(--pos)}
+table.cal tr.pagado td{color:var(--mut);text-decoration:line-through}
+table.cal tr.vencido td{color:var(--mut)}
+table.cal tr.corto td:nth-child(6),table.cal tr.corto td:nth-child(7){background:rgba(180,35,24,.12)}
+table.cal td .lnk{cursor:pointer}
+table.cal td .lnk:hover{text-decoration:underline}
+table.mini tr.hrow{cursor:pointer}
+table.mini tr.hrow:hover td,table.mini tr.hrow.sel td{background:var(--sum)}
+.covs{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.cov .kv{display:flex;justify-content:space-between;gap:12px;padding:2px 0}
+.cov .kv.fin{border-top:1px solid var(--line);margin-top:4px;padding-top:6px;font-size:16px}
+.estado{margin:8px 0 4px;padding:6px 8px;border-radius:8px;font-weight:600}
+.estado.bien{background:rgba(11,122,59,.12);color:var(--pos)}
+.estado.mal{background:rgba(180,35,24,.12);color:var(--neg)}
+.extra{margin:-4px 2px 12px}
+.frow{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line)}
+.frow.off{opacity:.6}
+dialog:has(.fuentes-tbl){width:min(94vw,520px)}
+.fuentes-tbl input{width:100%;min-width:90px;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+.bar .chip{font-weight:600}

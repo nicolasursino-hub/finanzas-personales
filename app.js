@@ -17,6 +17,9 @@ const state = {
   conceptos: [], cmap: new Map(), tarjetas: [], montos: new Map(), meses: new Map(),
   colapsados: new Set(),
   filtro: new Set(),   // vista por responsable; vacío = todos (no se guarda: siempre abre en "Todos")
+  vista: 'anual',      // 'anual' | 'saldos'
+  fuentes: [], fotos: [], fotoSaldos: new Map(), pagosSueltos: [], tarjetaMeses: new Map(), saldosOk: false,
+  saldosMes: null, saldosAnio: null, fotoSel: null,
 };
 const esAdmin = () => state.rol === 'admin';
 const $ = s => document.querySelector(s);
@@ -101,15 +104,7 @@ async function cotizacionOficial() {
 function askNumber(title, value, onSave, hint, conCotizacion) {
   const inp = el('input', { type: 'number', step: 'any', inputmode: 'decimal', value: value ?? '' });
   const info = el('div', { class: 'hint' }, hint || '');
-  const traer = conCotizacion ? el('button', { class: 'btn small', type: 'button', onclick: async ev => {
-    const b = ev.currentTarget; b.disabled = true; b.textContent = 'Buscando…';
-    try {
-      const { valor, fuente } = await cotizacionOficial();
-      inp.value = valor;
-      info.textContent = `Dólar oficial (venta) de hoy según ${fuente}. Revisalo y tocá Guardar.`;
-    } catch (_) { toast('No se pudo traer la cotización: cargala a mano'); }
-    b.disabled = false; b.textContent = 'Traer la de hoy';
-  } }, 'Traer la de hoy') : null;
+  const traer = conCotizacion ? botonCotizacion(inp, info) : null;
   modal(title, el('div', {}, field('Valor', inp), traer, info), [
     { text: 'Cancelar' },
     { text: 'Guardar', kind: 'pri', run: async () => {
@@ -158,8 +153,24 @@ async function cargarAnio(anio) {
     state.cmap = new Map(cs.map(c => [c.id, c]));
     state.montos = new Map(ms.map(m => [m.concepto_id + '|' + m.mes, m]));
     state.meses = new Map(mes.map(m => [m.mes, m]));
+    await cargarSaldos(anio);
     render();
   } catch (e) { fail(e); }
+}
+async function cargarSaldos(anio) {
+  try {
+    const [fu, fo, fs, ps, tm] = await Promise.all([
+      fetchAll(() => sb.from('fuentes').select('*').order('orden')),
+      fetchAll(() => sb.from('fotos').select('*')),
+      fetchAll(() => sb.from('foto_saldos').select('*')),
+      fetchAll(() => sb.from('pagos_sueltos').select('*').eq('anio', anio)),
+      fetchAll(() => sb.from('tarjeta_meses').select('*').eq('anio', anio)),
+    ]);
+    state.tarjetaMeses = new Map(tm.map(x => [x.tarjeta_id + '|' + x.mes, x]));
+    state.fuentes = fu; state.fotos = fo; state.pagosSueltos = ps;
+    state.fotoSaldos = new Map(fs.map(x => [x.foto_id + '|' + x.fuente_id, x]));
+    state.saldosOk = true;
+  } catch (e) { console.warn('Saldos no disponible', e); state.saldosOk = false; }
 }
 const recargar = () => cargarAnio(state.anio);
 
@@ -185,12 +196,17 @@ const deGrupo = g => todosGrupo(g).filter(visible);                   // lo que 
 const sumGrupo = (g, mes) => deGrupo(g).reduce((s, c) => s + (val(c.id, mes) || 0), 0);
 const baseGanancias = () => state.conceptos.find(c => c.grupo === 'INGRESO' && c.base_ganancias);
 // Imp. ganancias del mes: si hay importe real (recibo) manda ese; si no, % estimado × concepto base
+function gananciasBruto(mes) {   // importe a pagar (positivo), sin importar el filtro de la vista
+  const base = baseGanancias();
+  if (!base) return 0;
+  const m = state.meses.get(mes);
+  if (m && m.ganancias_real != null) return +m.ganancias_real;
+  return (val(base.id, mes) || 0) * (+(m?.pct_ganancias || 0));
+}
 function impGanancias(mes) {
   const base = baseGanancias();
   if (!base || !visible(base)) return 0;
-  const m = state.meses.get(mes);
-  if (m && m.ganancias_real != null) return -(+m.ganancias_real);
-  return -(val(base.id, mes) || 0) * (+(m?.pct_ganancias || 0));
+  return -gananciasBruto(mes);
 }
 const ingresos = mes => sumGrupo('INGRESO', mes) + impGanancias(mes);
 const gastos = mes => sumGrupo('FIJO', mes) + sumGrupo('TARJETA', mes) + sumGrupo('VARIABLE', mes);
@@ -227,6 +243,8 @@ function alternarFiltro(r) {
   render();
 }
 
+function cambiarVista(v) { if (state.vista === v) return; state.vista = v; state.irArriba = true; render(); }
+
 function render() {
   const app = $('#app');
   // Conserva la posición de la grilla al volver a dibujar (salvo al cambiar de año)
@@ -236,7 +254,10 @@ function render() {
   const selAnio = el('select', { onchange: ev => { state.irArriba = true; cargarAnio(parseInt(ev.target.value, 10)); } },
     state.anios.map(a => el('option', { value: a, selected: a === state.anio }, a)));
   const fila1 = el('div', { class: 'barrow' },
-    el('h1', {}, 'Finanzas'), selAnio,
+    el('h1', {}, 'Finanzas'),
+    chip('Anual', state.vista === 'anual', () => cambiarVista('anual')),
+    chip('Saldos', state.vista === 'saldos', () => cambiarVista('saldos')),
+    selAnio,
     esAdmin() ? el('button', { class: 'btn', onclick: nuevoAnio }, '+ Año') : null,
     el('span', { class: 'badge' }, esAdmin() ? 'Admin' : 'Solo lectura'),
     el('button', { class: 'btn', onclick: salir }, 'Salir'));
@@ -244,7 +265,8 @@ function render() {
     el('span', { class: 'badge' }, 'Ver:'),
     chip('Todos', state.filtro.size === 0, () => { state.filtro.clear(); render(); }),
     RESP.map(r => chip(r, state.filtro.has(r), () => alternarFiltro(r))));
-  app.replaceChildren(el('div', { class: 'bar' }, fila1, filtros), el('div', { class: 'wrap' }, tabla()));
+  const anual = state.vista === 'anual';
+  app.replaceChildren(el('div', { class: 'bar' }, fila1, anual ? filtros : null), el('div', { class: 'wrap' }, anual ? tabla() : vistaSaldos()));
   const nuevo = $('.wrap');
   nuevo.scrollTop = pos[0]; nuevo.scrollLeft = pos[1];
 }
@@ -609,6 +631,468 @@ function nuevoAnio() {
       state.irArriba = true;
       await cargarAnio(nuevo);
     } }]);
+}
+
+// ============ Saldos: liquidez, compromisos del mes y cobertura ============
+const p2 = n => String(n).padStart(2, '0');
+const diasMes = (a, m) => new Date(a, m, 0).getDate();
+const fechaCorta = f => f.slice(8, 10) + '/' + f.slice(5, 7);
+const fechaLarga = f => fechaCorta(f) + '/' + f.slice(0, 4);
+const hoyISO = () => { const d = new Date(); return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`; };
+const $ars = n => (n < 0 ? '-$ ' : '$ ') + nf.format(Math.abs(n));
+const $usd = n => (n < 0 ? '-US$ ' : 'US$ ') + nf2.format(Math.abs(n));
+const monto$ = (moneda, n) => (moneda === 'USD' ? $usd(n) : $ars(n));
+const TIPOS_FUENTE = [['BANCO', 'Banco'], ['BILLETERA', 'Billetera virtual'], ['BROKER', 'Broker'], ['EFECTIVO', 'Efectivo']];
+
+const fotosOrd = () => [...state.fotos].sort((a, b) => (a.fecha < b.fecha ? -1 : a.fecha > b.fecha ? 1 : 0));
+const saldoFoto = (f, fid) => state.fotoSaldos.get(f.id + '|' + fid) || { ars: 0, usd: 0 };
+function totalesFoto(f) {
+  let ars = 0, usd = 0;
+  for (const s of state.fotoSaldos.values()) if (s.foto_id === f.id) { ars += +s.ars; usd += +s.usd; }
+  return { ars, usd };
+}
+// Foto de referencia: la elegida a mano o, si no, la más reciente hasta el fin del mes mirado
+function fotoRef(anio, mes) {
+  if (state.fotoSel) { const f = state.fotos.find(x => x.id === state.fotoSel); if (f) return f; }
+  const fin = `${anio}-${p2(mes)}-${p2(diasMes(anio, mes))}`;
+  const c = fotosOrd().filter(f => f.fecha <= fin);
+  return c.length ? c[c.length - 1] : null;
+}
+function mesSaldosInicial() {
+  const d = new Date(), y = d.getFullYear();
+  return state.anio === y ? d.getMonth() + 1 : (state.anio > y ? 1 : 12);
+}
+
+// Todo lo que entra y sale en el mes: conceptos de la Anual (con su día de pago), ganancias y pagos sueltos
+function compromisosMes(anio, mes) {
+  const ult = diasMes(anio, mes);
+  const fecha = d => `${anio}-${p2(mes)}-${p2(Math.min(d || ult, ult))}`;
+  const items = [];
+  for (const c of state.conceptos) {
+    if (c.grupo === 'TARJETA' && state.tarjetas.some(t => t.id === c.tarjeta_id)) continue;   // las tarjetas van agrupadas, una línea por resumen
+    const mm = state.montos.get(c.id + '|' + mes);
+    const v = mm ? raw(c.id, mes) : null;
+    if (!v) continue;
+    const dia = mm.dia_pago ?? c.dia_pago ?? null;
+    const t = state.tarjetas.find(x => x.id === c.tarjeta_id);
+    items.push({ tipo: 'concepto', key: 'c' + c.id, c, mm, nombre: c.nombre, detalle: t ? t.nombre : '', grupo: c.grupo,
+      dia, fecha: fecha(dia), moneda: c.moneda || 'ARS', monto: v, ingreso: c.grupo === 'INGRESO',
+      efectivo: !!c.efectivo, pagado: mm.estado === 'pagado' });
+  }
+  for (const t of state.tarjetas) {
+    const anual = state.conceptos.filter(c => c.grupo === 'TARJETA' && c.tarjeta_id === t.id).reduce((s, c) => s + (val(c.id, mes) || 0), 0);
+    const tm = state.tarjetaMeses.get(t.id + '|' + mes);
+    const imp = tm && tm.importe != null ? +tm.importe : anual;
+    const impU = tm && tm.importe_usd != null ? +tm.importe_usd : 0;
+    if (!imp && !impU) continue;
+    const dia = tm?.dia_pago ?? t.dia_pago ?? null;
+    const b = { tipo: 'tarjeta', t, tm, anual, detalle: 'tarjeta', grupo: 'TARJETA', dia, fecha: fecha(dia), ingreso: false, efectivo: false,
+      pagado: !!(tm && tm.pagado), ajustado: !!(tm && tm.importe != null) };
+    if (imp) items.push({ ...b, key: 't' + t.id, nombre: t.nombre, moneda: 'ARS', monto: imp });
+    if (impU) items.push({ ...b, key: 'tu' + t.id, nombre: t.nombre + ' (US$)', moneda: 'USD', monto: impU });
+  }
+  const base = baseGanancias();
+  const gan = gananciasBruto(mes);
+  if (base && gan > 0) {
+    const ib = items.find(i => i.c === base);
+    const dia = ib ? ib.dia : null;
+    items.push({ tipo: 'ganancias', key: 'g', nombre: 'Imp. Ganancias', detalle: '', grupo: 'FIJO', dia, fecha: fecha(dia),
+      moneda: 'ARS', monto: gan, ingreso: false, efectivo: false, pagado: ib ? ib.pagado : false });
+  }
+  for (const p of state.pagosSueltos.filter(x => x.anio === anio && x.mes === mes)) {
+    items.push({ tipo: 'suelto', key: 's' + p.id, p, nombre: p.nombre, detalle: 'suelto', grupo: p.ingreso ? 'INGRESO' : 'VARIABLE',
+      dia: p.dia, fecha: fecha(p.dia), moneda: p.moneda || 'ARS', monto: +p.monto, ingreso: !!p.ingreso,
+      efectivo: !!p.efectivo, pagado: !!p.pagado });
+  }
+  for (const it of items) it.sinDia = it.dia == null;
+  return items;
+}
+
+// Recorre los movimientos en orden de fecha (primero los cobros del día) y lleva el saldo en pesos y en dólares por separado
+function cobertura(items, foto) {
+  const liq = foto ? totalesFoto(foto) : { ars: 0, usd: 0 };
+  let a = liq.ars, u = liq.usd;
+  const r = { liq, foto, minA: a, minU: u, cortaA: null, cortaU: null, primerPagoA: null, primerPagoU: null,
+    pend: { ARS: { ing: 0, egr: 0 }, USD: { ing: 0, egr: 0 } }, efectivo: { ARS: 0, USD: 0 } };
+  r.items = [...items].sort((x, y) => (x.fecha < y.fecha ? -1 : x.fecha > y.fecha ? 1 : (x.ingreso === y.ingreso ? x.nombre.localeCompare(y.nombre) : (x.ingreso ? -1 : 1))));
+  for (const it of r.items) {
+    it.cuenta = !it.pagado && (!foto || it.fecha >= foto.fecha);
+    it.vencido = !it.pagado && !!foto && it.fecha < foto.fecha;
+    if (it.cuenta) {
+      const usd = it.moneda === 'USD';
+      const d = it.ingreso ? it.monto : -it.monto;
+      r.pend[it.moneda][it.ingreso ? 'ing' : 'egr'] += it.monto;
+      if (usd) u += d; else a += d;
+      if (!it.ingreso) {
+        if (usd && !r.primerPagoU) r.primerPagoU = it.fecha;
+        if (!usd && !r.primerPagoA) r.primerPagoA = it.fecha;
+        if (it.efectivo) r.efectivo[it.moneda] += it.monto;
+      }
+      r.minA = Math.min(r.minA, a); r.minU = Math.min(r.minU, u);
+      if (a < 0 && !r.cortaA) r.cortaA = it.fecha;
+      if (u < 0 && !r.cortaU) r.cortaU = it.fecha;
+    }
+    it.saldoA = a; it.saldoU = u;
+  }
+  r.finA = a; r.finU = u;
+  return r;
+}
+
+function botonCotizacion(inp, info) {
+  return el('button', { class: 'btn small', type: 'button', onclick: async ev => {
+    const b = ev.currentTarget; b.disabled = true; b.textContent = 'Buscando…';
+    try {
+      const { valor, fuente } = await cotizacionOficial();
+      inp.value = valor;
+      info.textContent = `Dólar oficial (venta) de hoy según ${fuente}. Revisalo y tocá Guardar.`;
+    } catch (_) { toast('No se pudo traer la cotización: cargala a mano'); }
+    b.disabled = false; b.textContent = 'Traer la de hoy';
+  } }, 'Traer la de hoy');
+}
+
+function vistaSaldos() {
+  const admin = esAdmin();
+  if (!state.saldosOk) {
+    return el('div', { class: 'saldos' }, el('div', { class: 'card' },
+      'Todavía falta crear las tablas de Saldos: ejecutá migracion_saldos.sql en el SQL Editor de Supabase y recargá la página.'));
+  }
+  if (state.saldosAnio !== state.anio) { state.saldosMes = mesSaldosInicial(); state.saldosAnio = state.anio; }
+  const anio = state.anio, mes = state.saldosMes;
+  const foto = fotoRef(anio, mes);
+  const items = compromisosMes(anio, mes);
+  const cov = cobertura(items, foto);
+  const k = foto && foto.cotizacion ? +foto.cotizacion : 0;
+
+  // --- Controles ---
+  const selMes = el('select', { onchange: ev => { state.saldosMes = parseInt(ev.target.value, 10); state.fotoSel = null; render(); } },
+    rango(1, 12).map(m => el('option', { value: m, selected: m === mes }, MESES[m - 1] + ' ' + anio)));
+  const selFoto = el('select', { onchange: ev => { state.fotoSel = ev.target.value || null; render(); } },
+    el('option', { value: '' }, 'Foto: la más reciente del mes'),
+    [...fotosOrd()].reverse().map(f => el('option', { value: f.id, selected: state.fotoSel === f.id }, fechaLarga(f.fecha))));
+  const ctrl = el('div', { class: 'ctrl' }, selMes, selFoto,
+    admin ? el('button', { class: 'btn pri', onclick: () => editarFoto(null) }, '+ Foto') : null,
+    admin && foto ? el('button', { class: 'btn', onclick: () => editarFoto(foto) }, 'Editar foto') : null,
+    admin ? el('button', { class: 'btn', onclick: gestionarFuentes }, 'Fuentes') : null,
+    admin ? el('button', { class: 'btn', onclick: () => editarSuelto(null) }, '+ Pago suelto') : null);
+
+  // --- Liquidez ---
+  let liquidez;
+  if (!foto) {
+    liquidez = el('div', { class: 'card' }, el('h3', {}, 'Liquidez'),
+      el('div', { class: 'hint' }, admin ? 'Todavía no hay una foto para este mes. Tocá "+ Foto" y cargá los saldos de cada cuenta.' : 'Todavía no hay una foto de liquidez.'));
+  } else {
+    const fs = state.fuentes.filter(x => x.activa || saldoFoto(foto, x.id).ars || saldoFoto(foto, x.id).usd);
+    liquidez = el('div', { class: 'card' },
+      el('h3', {}, 'Liquidez al ' + fechaLarga(foto.fecha), el('span', { class: 'mut' }, k ? ` · dólar ${nf.format(k)}` : '')),
+      el('div', { class: 'tscroll' }, el('table', { class: 'mini' },
+        el('thead', {}, el('tr', {}, el('th', { class: 'l' }, 'Fuente'), el('th', {}, 'Pesos'), el('th', {}, 'Dólares'))),
+        el('tbody', {}, fs.map(x => { const s = saldoFoto(foto, x.id);
+          return el('tr', {}, el('td', { class: 'l' }, x.nombre, el('span', { class: 'mut' }, ' · ' + x.titular)), el('td', {}, s.ars ? nf.format(+s.ars) : '–'), el('td', {}, s.usd ? nf2.format(+s.usd) : '–')); }),
+          el('tr', { class: 'tot' }, el('td', { class: 'l' }, 'Total'), el('td', {}, nf.format(cov.liq.ars)), el('td', {}, nf2.format(cov.liq.usd))),
+          k ? el('tr', { class: 'mut' }, el('td', { class: 'l' }, 'Todo en pesos (al dólar de la foto)'), el('td', { colspan: 2 }, $ars(cov.liq.ars + cov.liq.usd * k))) : null))));
+  }
+
+  // --- Cobertura ---
+  const bloque = (titulo, mon, liq, P, fin, min, corta, primero) => {
+    const falta = Math.max(0, -min);
+    return el('div', { class: 'card cov' }, el('h3', {}, titulo),
+      el('div', { class: 'kv' }, el('span', {}, 'Liquidez'), el('b', {}, monto$(mon, liq))),
+      el('div', { class: 'kv' }, el('span', {}, 'Cobros pendientes'), el('b', {}, '+ ' + monto$(mon, P.ing))),
+      el('div', { class: 'kv' }, el('span', {}, 'Pagos pendientes'), el('b', {}, '- ' + monto$(mon, P.egr))),
+      el('div', { class: 'kv fin' }, el('span', {}, 'Saldo al cierre'), el('b', { class: signCls(fin) }, monto$(mon, fin))),
+      el('div', { class: 'estado ' + (corta ? 'mal' : 'bien') }, corta
+        ? `No alcanza desde el ${fechaCorta(corta)}: te faltan ${monto$(mon, falta)} como mínimo.`
+        : 'Alcanza para todo lo pendiente del mes.'),
+      el('div', { class: 'hint' }, primero
+        ? `Primer pago: ${fechaCorta(primero)}. Hasta ese día la liquidez en ${mon === 'USD' ? 'dólares' : 'pesos'} puede seguir rindiendo.`
+        : 'No hay pagos pendientes.'));
+  };
+  const resumen = !foto ? null : el('div', { class: 'covs' },
+    bloque('Pesos', 'ARS', cov.liq.ars, cov.pend.ARS, cov.finA, cov.minA, cov.cortaA, cov.primerPagoA),
+    bloque('Dólares', 'USD', cov.liq.usd, cov.pend.USD, cov.finU, cov.minU, cov.cortaU, cov.primerPagoU));
+  const extra = !foto ? null : el('div', { class: 'hint extra' },
+    (cov.efectivo.ARS || cov.efectivo.USD) ? `💵 A pagar en efectivo: ${[cov.efectivo.ARS ? $ars(cov.efectivo.ARS) : null, cov.efectivo.USD ? $usd(cov.efectivo.USD) : null].filter(Boolean).join(' + ')}. ` : '',
+    k ? `En total, al dólar de la foto: liquidez ${$ars(cov.liq.ars + cov.liq.usd * k)} y saldo al cierre ${$ars(cov.finA + cov.finU * k)}. ` : '',
+    'No se cuentan los pagos marcados como pagados ni los anteriores a la fecha de la foto, porque ya están descontados de sus saldos.');
+
+  // --- Calendario del mes ---
+  const filas = cov.items.map(it => {
+    const cls = ['', it.ingreso ? 'ing' : '', it.pagado ? 'pagado' : '', it.vencido ? 'vencido' : '', it.cuenta && (it.saldoA < 0 || it.saldoU < 0) ? 'corto' : ''].join(' ');
+    const chk = el('input', { type: 'checkbox', checked: it.pagado, disabled: !admin || it.tipo === 'ganancias', title: it.ingreso ? 'Cobrado' : 'Pagado',
+      onchange: ev => marcarPagado(it, ev.target.checked) });
+    const nombre = el('span', { class: admin ? 'lnk' : '', onclick: admin ? () => editarPagoItem(it) : null }, it.nombre);
+    const celda = mon => el('td', {}, it.moneda === mon ? (it.ingreso ? '+ ' : '') + (mon === 'USD' ? nf2.format(it.monto) : nf.format(it.monto)) : '');
+    return el('tr', { class: cls },
+      el('td', { class: 'c' }, chk),
+      el('td', {}, it.sinDia ? 's/d' : p2(it.dia)),
+      el('td', { class: 'l' }, nombre,
+        it.efectivo ? ' 💵' : '', it.detalle ? el('span', { class: 'mut' }, ' · ' + it.detalle) : null,
+        it.tipo === 'tarjeta' && it.moneda === 'ARS' ? el('span', { class: 'mut', title: 'Importe del resumen distinto de la suma de la Anual' }, it.ajustado ? ` · resumen ✎ (Anual ${nf.format(it.anual)})` : ' · según Anual') : null,
+        it.vencido ? el('span', { class: 'warn' }, ' · anterior a la foto, sin marcar') : null,
+        it.sinDia ? el('span', { class: 'warn' }, ' · sin día de pago') : null),
+      celda('ARS'), celda('USD'),
+      el('td', { class: it.cuenta ? signCls(it.saldoA) : 'mut' }, nf.format(it.saldoA)),
+      el('td', { class: it.cuenta ? signCls(it.saldoU) : 'mut' }, nf2.format(it.saldoU)));
+  });
+  const calendario = el('div', { class: 'card' }, el('h3', {}, 'Vencimientos de ' + MESES[mes - 1] + ' ' + anio),
+    cov.items.length ? el('div', { class: 'tscroll' }, el('table', { class: 'mini cal' },
+      el('thead', {}, el('tr', {}, el('th', {}, '✓'), el('th', {}, 'Día'), el('th', { class: 'l' }, 'Concepto'), el('th', {}, 'Pesos'), el('th', {}, 'US$'), el('th', {}, 'Saldo $'), el('th', {}, 'Saldo US$'))),
+      el('tbody', {},
+        foto ? el('tr', { class: 'ini' }, el('td'), el('td', {}, fechaCorta(foto.fecha)), el('td', { class: 'l' }, 'Liquidez de la foto'), el('td'), el('td'),
+          el('td', {}, nf.format(cov.liq.ars)), el('td', {}, nf2.format(cov.liq.usd))) : null,
+        filas)))
+      : el('div', { class: 'hint' }, 'No hay montos cargados para este mes en la Anual.'),
+    el('div', { class: 'hint' }, 'Los cobros del día se cuentan antes que los pagos. "s/d" = sin día de pago: se toma el último día del mes. ' + (admin ? 'Tocá el nombre para cambiar el día, marcarlo en efectivo o editarlo.' : '')));
+
+  // --- Historial ---
+  const ord = fotosOrd();
+  const hist = el('div', { class: 'card' }, el('h3', {}, 'Historial de fotos'),
+    ord.length ? el('div', { class: 'tscroll' }, el('table', { class: 'mini' },
+      el('thead', {}, el('tr', {}, el('th', { class: 'l' }, 'Fecha'), el('th', {}, 'Dólar'), el('th', {}, 'Pesos'), el('th', {}, 'US$'), el('th', {}, 'Todo en $'), el('th', {}, 'Variación'))),
+      el('tbody', {}, [...ord].reverse().map(f => {
+        const t = totalesFoto(f), kk = +f.cotizacion || 0;
+        const i = ord.indexOf(f), prev = i > 0 ? ord[i - 1] : null;
+        const eq = kk ? t.ars + t.usd * kk : null;
+        let vari = '';
+        if (prev && eq != null && +prev.cotizacion) { const tp = totalesFoto(prev); const d = eq - (tp.ars + tp.usd * +prev.cotizacion); vari = (d > 0 ? '+' : '') + nf.format(d); }
+        return el('tr', { class: 'hrow' + (foto && f.id === foto.id ? ' sel' : ''), onclick: () => { state.fotoSel = f.id; render(); } },
+          el('td', { class: 'l' }, fechaLarga(f.fecha)), el('td', {}, kk ? nf.format(kk) : ''), el('td', {}, nf.format(t.ars)), el('td', {}, nf2.format(t.usd)),
+          el('td', {}, eq != null ? nf.format(eq) : ''), el('td', { class: vari.startsWith('+') ? 'pos' : vari ? 'neg' : '' }, vari));
+      }))))
+      : el('div', { class: 'hint' }, 'Todavía no hay fotos guardadas.'),
+    el('div', { class: 'hint' }, 'Tocá una fila para ver esa foto arriba. "Todo en $" convierte los dólares con el dólar de cada foto.'));
+
+  return el('div', { class: 'saldos' }, ctrl, liquidez, resumen, extra, calendario, hist);
+}
+
+// ---- acciones de Saldos (solo admin; la base de datos lo vuelve a verificar) ----
+async function marcarPagado(it, v) {
+  try {
+    let r;
+    if (it.tipo === 'concepto') {
+      const estado = v ? 'pagado' : (it.mm.monto_real != null ? 'confirmado' : 'proyectado');
+      r = await sb.from('montos').update({ estado }).eq('id', it.mm.id);
+    } else if (it.tipo === 'suelto') {
+      r = await sb.from('pagos_sueltos').update({ pagado: v }).eq('id', it.p.id);
+    } else if (it.tipo === 'tarjeta') {
+      r = await sb.from('tarjeta_meses').upsert({ tarjeta_id: it.t.id, anio: state.anio, mes: state.saldosMes, pagado: v }, { onConflict: 'tarjeta_id,anio,mes' });
+    } else return;
+    if (r.error) throw r.error;
+    await recargar();
+  } catch (e) { fail(e); await recargar(); }
+}
+
+function editarPagoItem(it) {
+  if (it.tipo === 'suelto') return editarSuelto(it.p);
+  if (it.tipo === 'ganancias') return editarGananciasReal(state.saldosMes);
+  if (it.tipo === 'tarjeta') return editarTarjetaMes(it);
+  const c = it.c, mm = it.mm, mes = state.saldosMes;
+  const dia = el('input', { type: 'number', min: 1, max: 31, inputmode: 'numeric', value: it.dia ?? '', placeholder: 'sin día' });
+  const habitual = el('input', { type: 'checkbox', checked: mm.dia_pago == null });
+  const efectivo = el('input', { type: 'checkbox', checked: !!c.efectivo });
+  const pagado = el('input', { type: 'checkbox', checked: it.pagado });
+  modal(`${c.nombre} · ${MESES[mes - 1]} ${state.anio}`, el('div', {},
+    field('Día del mes en que ' + (it.ingreso ? 'se cobra' : 'se paga'), dia),
+    el('label', { class: 'check' }, habitual, 'Es el día habitual de este concepto (se usa en todos los meses)'),
+    it.ingreso ? null : el('label', { class: 'check' }, efectivo, 'Se paga en efectivo 💵'),
+    el('label', { class: 'check' }, pagado, it.ingreso ? 'Ya está cobrado' : 'Ya está pagado'),
+    el('div', { class: 'hint' }, 'Si tildás "habitual", los demás meses sin ajuste usan este día. Si no, el cambio vale solo para ' + MESES[mes - 1] + '.')),
+    [
+      { text: 'Cancelar' },
+      { text: 'Cambiar monto…', keepOpen: true, run: async () => { closeModal(); editarCelda(c, mes); } },
+      { text: 'Guardar', kind: 'pri', run: async () => {
+        const d = dia.value === '' ? null : parseInt(dia.value, 10);
+        if (d != null && (d < 1 || d > 31)) { toast('El día tiene que estar entre 1 y 31'); return false; }
+        const upd = { efectivo: it.ingreso ? !!c.efectivo : efectivo.checked };
+        if (habitual.checked) upd.dia_pago = d;
+        const r1 = await sb.from('conceptos').update(upd).eq('id', c.id);
+        const estado = pagado.checked ? 'pagado' : (mm.estado === 'pagado' ? (mm.monto_real != null ? 'confirmado' : 'proyectado') : mm.estado);
+        const r2 = await sb.from('montos').update({ dia_pago: habitual.checked ? null : d, estado }).eq('id', mm.id);
+        if (r1.error || r2.error) { fail(r1.error || r2.error); return false; }
+        await recargar();
+      } },
+    ]);
+}
+
+function editarTarjetaMes(it) {
+  const t = it.t, tm = it.tm, mes = state.saldosMes;
+  const dia = el('input', { type: 'number', min: 1, max: 31, inputmode: 'numeric', value: it.dia ?? '', placeholder: 'sin día' });
+  const habitual = el('input', { type: 'checkbox', checked: !tm || tm.dia_pago == null });
+  const imp = el('input', { type: 'number', step: 'any', inputmode: 'decimal', value: tm && tm.importe != null ? tm.importe : '', placeholder: String(Math.round(it.anual)) });
+  const impU = el('input', { type: 'number', step: 'any', inputmode: 'decimal', value: tm && tm.importe_usd != null ? tm.importe_usd : '', placeholder: '0' });
+  const pagado = el('input', { type: 'checkbox', checked: it.pagado });
+  const guardar = async cambios => {
+    const r = await sb.from('tarjeta_meses').upsert({ tarjeta_id: t.id, anio: state.anio, mes, ...cambios }, { onConflict: 'tarjeta_id,anio,mes' });
+    if (r.error) { fail(r.error); return false; }
+    return true;
+  };
+  modal(`${t.nombre} · ${MESES[mes - 1]} ${state.anio}`, el('div', {},
+    field('Día de vencimiento del resumen', dia),
+    el('label', { class: 'check' }, habitual, 'Es el día habitual de esta tarjeta (se usa en todos los meses)'),
+    field('Total del resumen en pesos', imp),
+    el('div', { class: 'hint' }, `En la Anual suman $ ${nf.format(it.anual)}. Si lo dejás vacío se usa ese valor; el resumen real suele ser distinto (por ejemplo, incluye consumos del mes anterior que no están desglosados en la Anual).`),
+    field('Total del resumen en dólares (opcional)', impU),
+    el('label', { class: 'check' }, pagado, 'Ya está pagado')),
+    [
+      { text: 'Cancelar' },
+      tm && tm.importe != null ? { text: 'Usar el de la Anual', kind: 'danger', run: async () => { if (!await guardar({ importe: null })) return false; await recargar(); } } : null,
+      { text: 'Guardar', kind: 'pri', run: async () => {
+        const d = dia.value === '' ? null : parseInt(dia.value, 10);
+        if (d != null && (d < 1 || d > 31)) { toast('El día tiene que estar entre 1 y 31'); return false; }
+        if (habitual.checked) {
+          const r = await sb.from('tarjetas').update({ dia_pago: d }).eq('id', t.id);
+          if (r.error) { fail(r.error); return false; }
+        }
+        const ok = await guardar({ dia_pago: habitual.checked ? null : d, importe: imp.value === '' ? null : Math.abs(parseFloat(imp.value)),
+          importe_usd: impU.value === '' ? null : Math.abs(parseFloat(impU.value)), pagado: pagado.checked });
+        if (!ok) return false;
+        await recargar();
+      } },
+    ].filter(Boolean));
+}
+
+function editarSuelto(p) {
+  const nombre = el('input', { type: 'text', value: p ? p.nombre : '', placeholder: 'Ej: Médico, Regalo' });
+  const dia = el('input', { type: 'number', min: 1, max: 31, inputmode: 'numeric', value: p?.dia ?? '', placeholder: 'sin día' });
+  const moneda = comboMoneda(p ? p.moneda : 'ARS');
+  const monto = el('input', { type: 'number', step: 'any', inputmode: 'decimal', value: p ? p.monto : '' });
+  const efectivo = el('input', { type: 'checkbox', checked: !!p?.efectivo });
+  const ingreso = el('input', { type: 'checkbox', checked: !!p?.ingreso });
+  const pagado = el('input', { type: 'checkbox', checked: !!p?.pagado });
+  const mes = state.saldosMes;
+  modal((p ? 'Editar pago suelto' : 'Nuevo pago suelto') + ` · ${MESES[mes - 1]} ${state.anio}`, el('div', {},
+    field('Nombre', nombre),
+    el('div', { class: 'row2' }, field('Día', dia), field('Moneda', moneda)),
+    field('Monto', monto),
+    el('label', { class: 'check' }, efectivo, 'Se paga en efectivo 💵'),
+    el('label', { class: 'check' }, ingreso, 'Es un cobro (entra plata)'),
+    el('label', { class: 'check' }, pagado, 'Ya está pagado / cobrado'),
+    el('div', { class: 'hint' }, 'Es solo para este mes y no modifica la planilla Anual.')),
+    [
+      { text: 'Cancelar' },
+      p ? { text: 'Eliminar', kind: 'danger', run: async () => {
+        const { error } = await sb.from('pagos_sueltos').delete().eq('id', p.id);
+        if (error) { fail(error); return false; }
+        await recargar();
+      } } : null,
+      { text: 'Guardar', kind: 'pri', run: async () => {
+        const n = nombre.value.trim();
+        if (!n) { toast('Escribí un nombre'); return false; }
+        if (monto.value === '') { toast('Ingresá un monto'); return false; }
+        const d = dia.value === '' ? null : parseInt(dia.value, 10);
+        if (d != null && (d < 1 || d > 31)) { toast('El día tiene que estar entre 1 y 31'); return false; }
+        const fila = { anio: state.anio, mes, nombre: n, dia: d, moneda: moneda.value, monto: Math.abs(parseFloat(monto.value)),
+          efectivo: efectivo.checked, ingreso: ingreso.checked, pagado: pagado.checked };
+        const r = p ? await sb.from('pagos_sueltos').update(fila).eq('id', p.id) : await sb.from('pagos_sueltos').insert(fila);
+        if (r.error) { fail(r.error); return false; }
+        await recargar();
+      } },
+    ].filter(Boolean));
+}
+
+function editarFoto(f) {
+  const base = f || fotosOrd().pop() || null;
+  const fecha = el('input', { type: 'date', value: f ? f.fecha : hoyISO() });
+  const cotI = el('input', { type: 'number', step: 'any', inputmode: 'decimal', value: (f ? f.cotizacion : base?.cotizacion) ?? '' });
+  const info = el('div', { class: 'hint' }, 'Dólar oficial (venta) de ese día: se guarda con la foto para convertir los dólares.');
+  const fs = state.fuentes.filter(x => x.activa || (f && (saldoFoto(f, x.id).ars || saldoFoto(f, x.id).usd)));
+  const num = v => el('input', { type: 'number', step: 'any', inputmode: 'decimal', value: v || '' });
+  const filas = fs.map(x => { const s = base ? saldoFoto(base, x.id) : { ars: 0, usd: 0 }; return { x, ars: num(+s.ars), usd: num(+s.usd) }; });
+  const botones = [{ text: 'Cancelar' }];
+  if (f) botones.push({ text: 'Eliminar foto', kind: 'danger', run: async () => { eliminarFoto(f); return false; } });
+  botones.push({ text: 'Guardar', kind: 'pri', run: async () => {
+    if (!fecha.value) { toast('Elegí la fecha'); return false; }
+    if (state.fotos.some(x => x.fecha === fecha.value && (!f || x.id !== f.id))) { toast('Ya hay una foto de esa fecha: editala'); return false; }
+    const cotz = cotI.value === '' ? null : parseFloat(cotI.value);
+    let id = f?.id;
+    if (f) {
+      const r = await sb.from('fotos').update({ fecha: fecha.value, cotizacion: cotz }).eq('id', f.id);
+      if (r.error) { fail(r.error); return false; }
+    } else {
+      const r = await sb.from('fotos').insert({ fecha: fecha.value, cotizacion: cotz }).select().single();
+      if (r.error) { fail(r.error); return false; }
+      id = r.data.id;
+    }
+    const saldos = filas.map(({ x, ars, usd }) => ({ foto_id: id, fuente_id: x.id, ars: ars.value === '' ? 0 : parseFloat(ars.value), usd: usd.value === '' ? 0 : parseFloat(usd.value) }));
+    if (saldos.length) {
+      const r = await sb.from('foto_saldos').upsert(saldos, { onConflict: 'foto_id,fuente_id' });
+      if (r.error) { fail(r.error); return false; }
+    }
+    state.fotoSel = id;
+    await recargar();
+  } });
+  modal(f ? 'Foto del ' + fechaLarga(f.fecha) : 'Nueva foto de liquidez', el('div', {},
+    el('div', { class: 'row2' }, field('Fecha', fecha), field('Dólar oficial venta', cotI)),
+    botonCotizacion(cotI, info), info,
+    el('table', { class: 'mini fuentes-tbl' },
+      el('thead', {}, el('tr', {}, el('th', { class: 'l' }, 'Fuente'), el('th', {}, 'Pesos'), el('th', {}, 'Dólares'))),
+      el('tbody', {}, filas.map(({ x, ars, usd }) => el('tr', {}, el('td', { class: 'l' }, x.nombre), el('td', {}, ars), el('td', {}, usd))))),
+    el('div', { class: 'hint' }, f ? 'Corregí lo que haga falta.' : (base ? 'Se copiaron los saldos de la última foto: actualizalos con los de hoy.' : 'Cargá el saldo de cada fuente (vacío = 0).'))), botones);
+}
+
+function eliminarFoto(f) {
+  modal('Eliminar foto', el('div', {}, 'Se borra la foto del ' + fechaLarga(f.fecha) + ' con todos sus saldos. Esto no se puede deshacer.'), [
+    { text: 'Cancelar' },
+    { text: 'Eliminar', kind: 'danger', run: async () => {
+      const { error } = await sb.from('fotos').delete().eq('id', f.id);
+      if (error) { fail(error); return false; }
+      if (state.fotoSel === f.id) state.fotoSel = null;
+      await recargar();
+    } },
+  ]);
+}
+
+function gestionarFuentes() {
+  const fila = x => el('div', { class: 'frow' + (x.activa ? '' : ' off') },
+    el('span', {}, x.nombre, el('span', { class: 'mut' }, ` · ${TIPOS_FUENTE.find(t => t[0] === x.tipo)?.[1] || x.tipo} · ${x.titular}`)),
+    x.activa ? el('button', { class: 'btn small', onclick: () => editarFuente(x) }, 'Editar')
+      : el('button', { class: 'btn small', onclick: async () => {
+        const { error } = await sb.from('fuentes').update({ activa: true }).eq('id', x.id);
+        if (error) return fail(error);
+        await recargar(); gestionarFuentes();
+      } }, 'Reactivar'));
+  const activas = state.fuentes.filter(x => x.activa), quitadas = state.fuentes.filter(x => !x.activa);
+  modal('Fuentes de dinero', el('div', {},
+    activas.map(fila),
+    quitadas.length ? el('div', { class: 'hint', style: 'margin-top:10px' }, 'Quitadas (conservan su historial)') : null,
+    quitadas.map(fila)),
+    [{ text: 'Cerrar' }, { text: '+ Fuente', kind: 'pri', run: async () => { editarFuente(null); return false; } }]);
+}
+
+function editarFuente(x) {
+  const nombre = el('input', { type: 'text', value: x ? x.nombre : '', placeholder: 'Ej: Brubank Nico' });
+  const tipo = el('select', {}, TIPOS_FUENTE.map(([v, t]) => el('option', { value: v, selected: x && x.tipo === v }, t)));
+  const titular = el('select', {}, RESP.map(r => el('option', { value: r, selected: (x ? x.titular : 'Nico') === r }, r)));
+  const conf = el('input', { type: 'text', placeholder: 'Escribí BORRAR para borrar por completo' });
+  const volver = async () => { gestionarFuentes(); return false; };
+  const botones = [{ text: 'Volver', run: volver }];
+  if (x) {
+    botones.push({ text: 'Quitar', kind: 'danger', run: async () => {
+      const { error } = await sb.from('fuentes').update({ activa: false }).eq('id', x.id);
+      if (error) { fail(error); return false; }
+      await recargar(); return volver();
+    } });
+    botones.push({ text: 'Borrar…', kind: 'danger', run: async () => {
+      if (conf.value.trim().toUpperCase() !== 'BORRAR') { toast('Escribí BORRAR para confirmar'); return false; }
+      const { error } = await sb.from('fuentes').delete().eq('id', x.id);
+      if (error) { fail(error); return false; }
+      await recargar(); return volver();
+    } });
+  }
+  botones.push({ text: 'Guardar', kind: 'pri', run: async () => {
+    const n = nombre.value.trim();
+    if (!n) { toast('Escribí un nombre'); return false; }
+    if (state.fuentes.some(y => y.nombre.toLowerCase() === n.toLowerCase() && (!x || y.id !== x.id))) { toast('Ya existe una fuente con ese nombre'); return false; }
+    const fila = { nombre: n, tipo: tipo.value, titular: titular.value };
+    const r = x ? await sb.from('fuentes').update(fila).eq('id', x.id)
+      : await sb.from('fuentes').insert({ ...fila, orden: Math.max(0, ...state.fuentes.map(y => y.orden)) + 1 });
+    if (r.error) { fail(r.error); return false; }
+    await recargar(); return volver();
+  } });
+  modal(x ? 'Editar fuente' : 'Nueva fuente', el('div', {},
+    field('Nombre', nombre), el('div', { class: 'row2' }, field('Tipo', tipo), field('Titular', titular)),
+    x ? el('div', {}, el('div', { class: 'hint' }, '"Quitar" la oculta de las fotos nuevas pero conserva el historial. "Borrar…" elimina también sus saldos de todas las fotos.'), conf) : null),
+    botones);
 }
 
 // ============ Arranque ============
