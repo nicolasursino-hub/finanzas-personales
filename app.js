@@ -429,7 +429,7 @@ function editarCelda(c, mes) {
   const inP = el('input', { type: 'number', step: 'any', inputmode: 'decimal', value: m ? m.monto_proyectado : '' });
   const inR = el('input', { type: 'number', step: 'any', inputmode: 'decimal', value: m && m.monto_real != null ? m.monto_real : '' });
   const sel = el('select', {}, ['proyectado', 'confirmado', 'pagado'].map(x =>
-    el('option', { value: x, selected: (m ? m.estado : 'proyectado') === x }, x)));
+    el('option', { value: x, selected: (m ? m.estado : 'proyectado') === x }, x[0].toUpperCase() + x.slice(1))));
   const chk = el('input', { type: 'checkbox' });
   const aviso = mes < 12 ? el('label', { class: 'check' }, chk, 'Aplicar el proyectado a los meses siguientes de ' + state.anio) : null;
   const prev = el('div', { class: 'hint' });
