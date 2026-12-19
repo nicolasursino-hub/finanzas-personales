@@ -81,9 +81,36 @@ function modal(title, body, buttons) {
 const closeModal = () => $('#dlg').close();
 function field(label, input) { return el('div', { class: 'field' }, el('label', {}, label), input); }
 
-function askNumber(title, value, onSave, hint) {
+// Fuentes públicas del dólar oficial (venta). Se prueban en orden; si ninguna responde, se carga a mano.
+const FUENTES_DOLAR = [
+  { nombre: 'DolarApi', url: 'https://dolarapi.com/v1/dolares/oficial', leer: j => j.venta },
+  { nombre: 'Bluelytics', url: 'https://api.bluelytics.com.ar/v2/latest', leer: j => j.oficial && j.oficial.value_sell },
+];
+async function cotizacionOficial() {
+  for (const f of FUENTES_DOLAR) {
+    try {
+      const r = await fetch(f.url, { cache: 'no-store' });
+      if (!r.ok) continue;
+      const v = Number(f.leer(await r.json()));
+      if (isFinite(v) && v > 0) return { valor: v, fuente: f.nombre };
+    } catch (_) { /* prueba la siguiente */ }
+  }
+  throw new Error('ninguna fuente respondió');
+}
+
+function askNumber(title, value, onSave, hint, conCotizacion) {
   const inp = el('input', { type: 'number', step: 'any', inputmode: 'decimal', value: value ?? '' });
-  modal(title, el('div', {}, field('Valor', inp), hint ? el('div', { class: 'hint' }, hint) : null), [
+  const info = el('div', { class: 'hint' }, hint || '');
+  const traer = conCotizacion ? el('button', { class: 'btn small', type: 'button', onclick: async ev => {
+    const b = ev.currentTarget; b.disabled = true; b.textContent = 'Buscando…';
+    try {
+      const { valor, fuente } = await cotizacionOficial();
+      inp.value = valor;
+      info.textContent = `Dólar oficial (venta) de hoy según ${fuente}. Revisalo y tocá Guardar.`;
+    } catch (_) { toast('No se pudo traer la cotización: cargala a mano'); }
+    b.disabled = false; b.textContent = 'Traer la de hoy';
+  } }, 'Traer la de hoy') : null;
+  modal(title, el('div', {}, field('Valor', inp), traer, info), [
     { text: 'Cancelar' },
     { text: 'Guardar', kind: 'pri', run: async () => {
       if (inp.value === '') { toast('Ingresá un valor'); return false; }
@@ -156,11 +183,14 @@ const visible = c => state.filtro.size === 0 || state.filtro.has(c.responsable |
 const todosGrupo = g => state.conceptos.filter(c => c.grupo === g);   // sin filtrar
 const deGrupo = g => todosGrupo(g).filter(visible);                   // lo que muestra la vista
 const sumGrupo = (g, mes) => deGrupo(g).reduce((s, c) => s + (val(c.id, mes) || 0), 0);
+const baseGanancias = () => state.conceptos.find(c => c.grupo === 'INGRESO' && c.base_ganancias);
+// Imp. ganancias del mes: si hay importe real (recibo) manda ese; si no, % estimado × concepto base
 function impGanancias(mes) {
-  const sueldo = state.conceptos.find(c => c.grupo === 'INGRESO' && c.nombre.trim().toUpperCase() === 'SUELDO' && visible(c));
-  const base = sueldo ? (val(sueldo.id, mes) || 0) : 0;
-  const pct = +(state.meses.get(mes)?.pct_ganancias || 0);
-  return -base * pct;
+  const base = baseGanancias();
+  if (!base || !visible(base)) return 0;
+  const m = state.meses.get(mes);
+  if (m && m.ganancias_real != null) return -(+m.ganancias_real);
+  return -(val(base.id, mes) || 0) * (+(m?.pct_ganancias || 0));
 }
 const ingresos = mes => sumGrupo('INGRESO', mes) + impGanancias(mes);
 const gastos = mes => sumGrupo('FIJO', mes) + sumGrupo('TARJETA', mes) + sumGrupo('VARIABLE', mes);
@@ -258,7 +288,7 @@ function tabla() {
         const mes = state.meses.get(m);
         if (mes?.cerrado) return toast('Mes cerrado: reabrilo (🔓) para cambiar la cotización');
         askNumber(`Cotización ${MESES[m - 1]} ${state.anio}`, mes?.cotizacion_venta, v => guardarMes(m, { cotizacion_venta: v }),
-          'Dólar oficial, cotización de venta.');
+          'Dólar oficial, cotización de venta.', true);
       } : null,
     }),
   );
@@ -310,11 +340,30 @@ function tabla() {
             Math.round((state.meses.get(m)?.pct_ganancias || 0) * 100), v => guardarMes(m, { pct_ganancias: v / 100 }),
             'Escribí el porcentaje, por ejemplo 24 para 24%. Se aplica sobre el SUELDO.') : null,
         }),
-        fila('Imp. Ganancias', impGanancias, { cls: 'meta' }),
+        fila(['Imp. Ganancias', baseGanancias() ? null : el('span', { class: 'vista' }, ' · falta marcar la base')], impGanancias, {
+          cls: 'meta',
+          cellCls: (v, m) => (state.meses.get(m)?.ganancias_real != null ? 'real' : 'proy'),
+          onCell: admin ? m => editarGananciasReal(m) : null,
+        }),
       );
     }
   }
   return el('table', {}, thead, body);
+}
+
+function editarGananciasReal(m) {
+  const mes = state.meses.get(m);
+  const inp = el('input', { type: 'number', step: 'any', inputmode: 'decimal', value: mes?.ganancias_real ?? '' });
+  const est = Math.round(-impGanancias(m));
+  const botones = [{ text: 'Cancelar' }];
+  if (mes?.ganancias_real != null) botones.push({ text: 'Volver al estimado', kind: 'danger', run: async () => { await guardarMes(m, { ganancias_real: null }); } });
+  botones.push({ text: 'Guardar', kind: 'pri', run: async () => {
+    if (inp.value === '') { toast('Ingresá el importe'); return false; }
+    await guardarMes(m, { ganancias_real: Math.abs(parseFloat(inp.value)) });
+  } });
+  modal(`Ganancias ${MESES[m - 1]} ${state.anio}`, el('div', {},
+    field('Importe descontado en el recibo', inp),
+    el('div', { class: 'hint' }, 'Cargalo en positivo. Reemplaza al cálculo por porcentaje de ese mes' + (mes?.ganancias_real == null ? ` (estimado actual: $ ${nf.format(est)}).` : '.'))), botones);
 }
 
 function filaConcepto(c) {
@@ -461,6 +510,7 @@ function editarConcepto(c) {
   const tarjeta = comboTarjetas(c.tarjeta_id);
   const moneda = comboMoneda(c.moneda);
   const resp = comboResp(c.responsable || 'Familiar');
+  const chkBase = el('input', { type: 'checkbox', checked: !!c.base_ganancias });
   const hermanos = state.conceptos.filter(x => x.grupo === c.grupo && (x.tarjeta_id || '') === (c.tarjeta_id || ''));
   const idx = hermanos.findIndex(x => x.id === c.id);
   const mover = async dir => {
@@ -475,6 +525,7 @@ function editarConcepto(c) {
     field('Nombre', nombre), c.grupo === 'TARJETA' ? field('Tarjeta', tarjeta) : null,
     field('Moneda', moneda),
     field('Responsable', resp),
+    c.grupo === 'INGRESO' ? el('label', { class: 'check' }, chkBase, 'Es la base para calcular ganancias (el % se aplica sobre este concepto)') : null,
     el('div', { class: 'hint' }, 'Si cambiás la moneda, los montos ya cargados no se convierten: se interpretan en la nueva moneda.'),
     el('div', { class: 'row2' },
       el('button', { class: 'btn', type: 'button', onclick: () => mover(-1) }, '▲ Subir'),
@@ -487,6 +538,13 @@ function editarConcepto(c) {
         if (!n) { toast('El nombre no puede quedar vacío'); return false; }
         const upd = { nombre: n, moneda: moneda.value, responsable: resp.value };
         if (c.grupo === 'TARJETA') upd.tarjeta_id = tarjeta.value;
+        if (c.grupo === 'INGRESO' && chkBase.checked !== !!c.base_ganancias) {
+          if (chkBase.checked) {   // solo puede haber una base: se desmarca la anterior primero
+            const r = await sb.from('conceptos').update({ base_ganancias: false }).eq('grupo', 'INGRESO').eq('base_ganancias', true);
+            if (r.error) { fail(r.error); return false; }
+          }
+          upd.base_ganancias = chkBase.checked;
+        }
         const { error } = await sb.from('conceptos').update(upd).eq('id', c.id);
         if (error) { fail(error); return false; }
         await recargar();

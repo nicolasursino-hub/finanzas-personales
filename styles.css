@@ -59,3 +59,4 @@ tr.s1 td,tr.s1 td.name{font-size:18px}
 tr.s2 td,tr.s2 td.name{font-size:15px}
 tr.s3 td,tr.s3 td.name{font-size:12px}
 .vista{font-size:12px;font-weight:600;color:var(--acc)}
+tr.meta td.real{color:var(--ink);font-weight:600}
