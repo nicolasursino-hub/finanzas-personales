@@ -96,3 +96,16 @@ table.mini tr.hrow:hover td,table.mini tr.hrow.sel td{background:var(--sum)}
 dialog:has(.fuentes-tbl){width:min(94vw,520px)}
 .fuentes-tbl input{width:100%;min-width:90px;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
 .bar .chip{font-weight:600}
+
+/* Gráfico de evolución del saldo */
+tr.graf td{padding:0;height:50px}
+tr.graf td.name{padding:5px 8px;font-size:13px}
+td.gcell{position:relative;min-width:64px}
+td.gcell svg{position:absolute;inset:0;width:100%;height:100%;display:block;overflow:visible}
+td.gcell .g0{stroke:var(--mut);stroke-width:1;stroke-dasharray:3 3;opacity:.6}
+td.gcell .gl{fill:none;stroke:var(--acc);stroke-width:2;stroke-linejoin:round}
+td.gcell .gdot{position:absolute;left:50%;width:7px;height:7px;border-radius:50%;background:var(--acc);transform:translate(-50%,-50%)}
+td.gcell .gdot.max{width:13px;height:13px;background:var(--pos);box-shadow:0 0 0 3px rgba(11,122,59,.25)}
+td.gcell .gdot.min{width:13px;height:13px;background:var(--neg);box-shadow:0 0 0 3px rgba(180,35,24,.25)}
+tr.graf td.name{white-space:normal;line-height:1.2}
+tr.graf .rotulo{display:block;margin-left:14px;font-size:11px}

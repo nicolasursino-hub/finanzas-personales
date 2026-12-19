@@ -297,9 +297,40 @@ function tabla() {
     return tr;
   };
 
+  // --- Gráfico del saldo: una línea por mes, cada punto dentro de su columna ---
+  const graficoSaldo = () => {
+    const vals = M.map(saldo);
+    const lo = Math.min(0, ...vals), hi = Math.max(0, ...vals);
+    if (hi === lo) return null;
+    const plegado = state.colapsados.has('GRAFICO');
+    const H = 50, pad = 9, W = 100;
+    const y = v => pad + (hi - v) / (hi - lo) * (H - 2 * pad);
+    const iMax = vals.indexOf(Math.max(...vals)), iMin = vals.indexOf(Math.min(...vals));
+    const NS = 'http://www.w3.org/2000/svg';
+    const nodo = (tag, at) => { const n = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(at)) n.setAttribute(k, v); return n; };
+    const nameTd = el('td', { class: 'name' },
+      el('span', { class: 'caret', onclick: () => { plegado ? state.colapsados.delete('GRAFICO') : state.colapsados.add('GRAFICO'); render(); } }, plegado ? '▸' : '▾'),
+      'Evolución del saldo',
+      el('span', { class: 'vista rotulo' }, `Mejor ${MESES[iMax]} · Peor ${MESES[iMin]}`));
+    if (plegado) return el('tr', { class: 'sum graf' }, nameTd, el('td', { colspan: 13 }));
+    const celdas = M.map((m, i) => {
+      const svg = nodo('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' });
+      svg.append(nodo('line', { x1: 0, x2: W, y1: y(0), y2: y(0), class: 'g0', 'vector-effect': 'non-scaling-stroke' }));
+      const pts = [];
+      if (i > 0) pts.push(`0,${(y(vals[i - 1]) + y(vals[i])) / 2}`);
+      pts.push(`${W / 2},${y(vals[i])}`);
+      if (i < 11) pts.push(`${W},${(y(vals[i + 1]) + y(vals[i])) / 2}`);
+      svg.append(nodo('polyline', { points: pts.join(' '), class: 'gl', 'vector-effect': 'non-scaling-stroke' }));
+      return el('td', { class: 'gcell', title: `${MESES[i]}: ${fmt(vals[i]) || '0'}` }, svg,
+        el('span', { class: 'gdot' + (i === iMax ? ' max' : i === iMin ? ' min' : ''), style: `top:${y(vals[i])}px` }));
+    });
+    return el('tr', { class: 'sum graf' }, nameTd, celdas, el('td', { class: 'tot' }));
+  };
+
   // --- Resumen ---
   body.append(
     fila(['SALDO', state.filtro.size ? el('span', { class: 'vista' }, ' · vista: ' + [...state.filtro].join(' + ')) : null], saldo, { cls: 'sum s1', cellCls: v => signCls(v), signed: true }),
+    graficoSaldo(),
     fila(['SALDO ', el('span', { class: 'usd' }, 'USD')], saldoUsd, { cls: 'sum s3', cellCls: v => signCls(v), signed: true }),
     fila('INGRESOS', ingresos, { cls: 'sum s2' }),
     fila('GASTOS', gastos, { cls: 'sum s2' }),
