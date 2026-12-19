@@ -18,6 +18,7 @@ const state = {
   colapsados: new Set(),
   filtro: new Set(),   // vista por responsable; vacío = todos (no se guarda: siempre abre en "Todos")
   vista: 'anual',      // 'anual' | 'saldos'
+  nuevos: new Set(),   // conceptos agregados en esta sesión: se ven aunque todavía no tengan montos
   fuentes: [], fotos: [], fotoSaldos: new Map(), pagosSueltos: [], tarjetaMeses: new Map(), saldosOk: false,
   saldosMes: null, saldosAnio: null, fotoSel: null,
 };
@@ -192,7 +193,9 @@ function val(cid, mes) {
 const RESP = ['Familiar', 'Nico', 'Vane', 'Delfi'];
 const visible = c => state.filtro.size === 0 || state.filtro.has(c.responsable || 'Familiar');
 const todosGrupo = g => state.conceptos.filter(c => c.grupo === g);   // sin filtrar
-const deGrupo = g => todosGrupo(g).filter(visible);                   // lo que muestra la vista
+// Un concepto solo se muestra en los años en que tiene algún monto distinto de cero (o si recién lo agregaste)
+const conValor = c => state.nuevos.has(c.id + '|' + state.anio) || rango(1, 12).some(m => { const v = raw(c.id, m); return v != null && v !== 0; });
+const deGrupo = g => todosGrupo(g).filter(visible).filter(conValor);       // lo que muestra la vista
 const sumGrupo = (g, mes) => deGrupo(g).reduce((s, c) => s + (val(c.id, mes) || 0), 0);
 const baseGanancias = () => state.conceptos.find(c => c.grupo === 'INGRESO' && c.base_ganancias);
 // Imp. ganancias del mes: si hay importe real (recibo) manda ese; si no, % estimado × concepto base
@@ -343,7 +346,7 @@ function tabla() {
       const huerfanos = cs.filter(c => !c.tarjeta_id || !state.tarjetas.some(t => t.id === c.tarjeta_id));
       if (huerfanos.length) bloques.push({ nombre: '(sin tarjeta)', items: huerfanos });
       for (const { nombre: t, items } of bloques) {
-        if (state.filtro.size && !items.length) continue;
+        if (!items.length && !state.nuevos.has('t:' + (state.tarjetas.find(x => x.nombre === t)?.id))) continue;   // tarjeta sin consumos este año: se oculta (salvo la recién creada)
         body.append(el('tr', { class: 'sub' },
           el('td', { class: 'name' }, t),
           M.map(m => el('td', {}, fmt(items.reduce((s, c) => s + (val(c.id, m) || 0), 0)))),
@@ -506,6 +509,7 @@ function agregarConcepto(grupo) {
         const filas = rango(d, h).map(mes => ({ concepto_id: data.id, anio: state.anio, mes, monto_proyectado: P, estado: 'proyectado' }));
         const r = await sb.from('montos').insert(filas);
         if (r.error) { fail(r.error); return false; }
+        state.nuevos.add(data.id + '|' + state.anio);
         await recargar();
       } },
     ]);
@@ -520,8 +524,9 @@ function agregarTarjeta() {
       if (!n) { toast('Escribí un nombre'); return false; }
       if (state.tarjetas.some(t => t.nombre.toLowerCase() === n.toLowerCase())) { toast('Esa tarjeta ya existe'); return false; }
       const orden = Math.max(0, ...state.tarjetas.map(t => t.orden)) + 1;
-      const { error } = await sb.from('tarjetas').insert({ nombre: n, orden });
+      const { data, error } = await sb.from('tarjetas').insert({ nombre: n, orden }).select().single();
       if (error) { fail(error); return false; }
+      state.nuevos.add('t:' + data.id);
       await recargar();
     } },
   ]);
