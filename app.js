@@ -538,6 +538,11 @@ function editarConcepto(c) {
   const moneda = comboMoneda(c.moneda);
   const resp = comboResp(c.responsable || 'Familiar');
   const chkBase = el('input', { type: 'checkbox', checked: !!c.base_ganancias });
+  const movible = c.grupo !== 'INGRESO';
+  const campoTarj = field('Tarjeta', tarjeta);
+  campoTarj.style.display = c.grupo === 'TARJETA' ? '' : 'none';
+  const grupoSel = el('select', { onchange: () => { campoTarj.style.display = grupoSel.value === 'TARJETA' ? '' : 'none'; } },
+    GRUPOS.filter(g => g.id !== 'INGRESO').map(g => el('option', { value: g.id, selected: g.id === c.grupo }, g.titulo)));
   const hermanos = state.conceptos.filter(x => x.grupo === c.grupo && (x.tarjeta_id || '') === (c.tarjeta_id || ''));
   const idx = hermanos.findIndex(x => x.id === c.id);
   const mover = async dir => {
@@ -549,7 +554,9 @@ function editarConcepto(c) {
     closeModal(); await recargar();
   };
   modal('Editar concepto', el('div', {},
-    field('Nombre', nombre), c.grupo === 'TARJETA' ? field('Tarjeta', tarjeta) : null,
+    field('Nombre', nombre),
+    movible ? field('Grupo', grupoSel) : null,
+    movible ? campoTarj : null,
     field('Moneda', moneda),
     field('Responsable', resp),
     c.grupo === 'INGRESO' ? el('label', { class: 'check' }, chkBase, 'Es la base para calcular ganancias (el % se aplica sobre este concepto)') : null,
@@ -564,7 +571,11 @@ function editarConcepto(c) {
         const n = nombre.value.trim();
         if (!n) { toast('El nombre no puede quedar vacío'); return false; }
         const upd = { nombre: n, moneda: moneda.value, responsable: resp.value };
-        if (c.grupo === 'TARJETA') upd.tarjeta_id = tarjeta.value;
+        if (movible && grupoSel.value !== c.grupo) {   // cambio de grupo (ej.: de Fijos a una tarjeta)
+          upd.grupo = grupoSel.value;
+          upd.tarjeta_id = grupoSel.value === 'TARJETA' ? tarjeta.value : null;
+          upd.orden = Math.max(0, ...todosGrupo(grupoSel.value).map(x => x.orden)) + 1;
+        } else if (c.grupo === 'TARJETA') upd.tarjeta_id = tarjeta.value;
         if (c.grupo === 'INGRESO' && chkBase.checked !== !!c.base_ganancias) {
           if (chkBase.checked) {   // solo puede haber una base: se desmarca la anterior primero
             const r = await sb.from('conceptos').update({ base_ganancias: false }).eq('grupo', 'INGRESO').eq('base_ganancias', true);
