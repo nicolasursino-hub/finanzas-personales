@@ -4,14 +4,19 @@
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding-bottom:env(safe-area-inset-bottom)}
 button,input,select{font:inherit;color:inherit}
 button{cursor:pointer}
-.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 12px;position:sticky;top:0;background:var(--bg);z-index:30;border-bottom:1px solid var(--line)}
+.bar{padding:8px 12px;background:var(--bg);z-index:30;border-bottom:1px solid var(--line);flex:none}
+.barrow,.filtros{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.filtros{margin-top:6px}
 .bar h1{font-size:16px;margin:0 auto 0 0}
+.chip{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:3px 12px;font-size:13px}
+.chip.on{background:var(--acc);color:var(--acc-ink);border-color:var(--acc);font-weight:600}
 .bar select,.btn{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
 .btn.pri{background:var(--acc);color:var(--acc-ink);border-color:var(--acc);font-weight:600}
 .btn.danger{color:var(--neg);border-color:var(--neg)}
 .btn.small{padding:2px 8px;font-size:12px}
 .badge{font-size:12px;color:var(--mut)}
-.wrap{overflow:auto;max-height:calc(100vh - 56px)}
+#app{display:flex;flex-direction:column;height:100vh;height:100dvh}
+.wrap{flex:1;min-height:0;overflow:auto}
 table{border-collapse:separate;border-spacing:0;min-width:100%;background:var(--card)}
 th,td{padding:5px 8px;border-bottom:1px solid var(--line);white-space:nowrap;text-align:right}
 thead th{position:sticky;top:0;background:var(--card);z-index:20;color:var(--mut);font-weight:600}
@@ -48,3 +53,9 @@ dialog h2{font-size:16px;margin:0 0 10px}
 .login h1{margin:0 0 12px;font-size:20px}
 .center{text-align:center;margin:20vh 16px;color:var(--mut)}
 .usd{font-size:11px;color:var(--acc);font-weight:700}
+
+/* Resumen: Saldo grande, Ingresos/Gastos intermedio, Saldo USD chico */
+tr.s1 td,tr.s1 td.name{font-size:18px}
+tr.s2 td,tr.s2 td.name{font-size:15px}
+tr.s3 td,tr.s3 td.name{font-size:12px}
+.vista{font-size:12px;font-weight:600;color:var(--acc)}

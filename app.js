@@ -16,6 +16,7 @@ const state = {
   anios: [], anio: null,
   conceptos: [], cmap: new Map(), tarjetas: [], montos: new Map(), meses: new Map(),
   colapsados: new Set(),
+  filtro: new Set(),   // vista por responsable; vacío = todos (no se guarda: siempre abre en "Todos")
 };
 const esAdmin = () => state.rol === 'admin';
 const $ = s => document.querySelector(s);
@@ -150,10 +151,13 @@ function val(cid, mes) {
   if (v == null) return null;
   return esUsd(state.cmap.get(cid)) ? v * cot(mes) : v;
 }
-const deGrupo = g => state.conceptos.filter(c => c.grupo === g);
+const RESP = ['Familiar', 'Nico', 'Vane', 'Delfi'];
+const visible = c => state.filtro.size === 0 || state.filtro.has(c.responsable || 'Familiar');
+const todosGrupo = g => state.conceptos.filter(c => c.grupo === g);   // sin filtrar
+const deGrupo = g => todosGrupo(g).filter(visible);                   // lo que muestra la vista
 const sumGrupo = (g, mes) => deGrupo(g).reduce((s, c) => s + (val(c.id, mes) || 0), 0);
 function impGanancias(mes) {
-  const sueldo = state.conceptos.find(c => c.grupo === 'INGRESO' && c.nombre.trim().toUpperCase() === 'SUELDO');
+  const sueldo = state.conceptos.find(c => c.grupo === 'INGRESO' && c.nombre.trim().toUpperCase() === 'SUELDO' && visible(c));
   const base = sueldo ? (val(sueldo.id, mes) || 0) : 0;
   const pct = +(state.meses.get(mes)?.pct_ganancias || 0);
   return -base * pct;
@@ -184,16 +188,29 @@ function renderLogin() {
 }
 async function salir() { await sb.auth.signOut(); state.user = null; state.rol = null; state.anio = null; renderLogin(); }
 
+function chip(texto, activo, onclick) {
+  return el('button', { class: 'chip' + (activo ? ' on' : ''), type: 'button', onclick }, texto);
+}
+function alternarFiltro(r) {
+  state.filtro.has(r) ? state.filtro.delete(r) : state.filtro.add(r);
+  if (state.filtro.size === RESP.length) state.filtro.clear();
+  render();
+}
+
 function render() {
   const app = $('#app');
   const selAnio = el('select', { onchange: ev => cargarAnio(parseInt(ev.target.value, 10)) },
     state.anios.map(a => el('option', { value: a, selected: a === state.anio }, a)));
-  const bar = el('div', { class: 'bar' },
+  const fila1 = el('div', { class: 'barrow' },
     el('h1', {}, 'Finanzas'), selAnio,
     esAdmin() ? el('button', { class: 'btn', onclick: nuevoAnio }, '+ Año') : null,
     el('span', { class: 'badge' }, esAdmin() ? 'Admin' : 'Solo lectura'),
     el('button', { class: 'btn', onclick: salir }, 'Salir'));
-  app.replaceChildren(bar, el('div', { class: 'wrap' }, tabla()));
+  const filtros = el('div', { class: 'filtros' },
+    el('span', { class: 'badge' }, 'Ver:'),
+    chip('Todos', state.filtro.size === 0, () => { state.filtro.clear(); render(); }),
+    RESP.map(r => chip(r, state.filtro.has(r), () => alternarFiltro(r))));
+  app.replaceChildren(el('div', { class: 'bar' }, fila1, filtros), el('div', { class: 'wrap' }, tabla()));
 }
 
 function tabla() {
@@ -221,14 +238,14 @@ function tabla() {
 
   // --- Resumen ---
   body.append(
-    fila('SALDO', saldo, { cls: 'sum', cellCls: v => signCls(v), signed: true }),
-    fila('SALDO USD', saldoUsd, { cls: 'sum', cellCls: v => signCls(v), signed: true }),
-    fila('INGRESOS', ingresos, { cls: 'sum' }),
-    fila('GASTOS', gastos, { cls: 'sum' }),
+    fila(['SALDO', state.filtro.size ? el('span', { class: 'vista' }, ' · vista: ' + [...state.filtro].join(' + ')) : null], saldo, { cls: 'sum s1', cellCls: v => signCls(v), signed: true }),
+    fila(['SALDO ', el('span', { class: 'usd' }, 'USD')], saldoUsd, { cls: 'sum s3', cellCls: v => signCls(v), signed: true }),
+    fila('INGRESOS', ingresos, { cls: 'sum s2' }),
+    fila('GASTOS', gastos, { cls: 'sum s2' }),
   );
   // --- Cotización / cierre ---
   body.append(
-    fila('COTIZ. OFICIAL VENTA', m => state.meses.get(m)?.cotizacion_venta ?? null, {
+    fila('Cotiz. Oficial Venta', m => state.meses.get(m)?.cotizacion_venta ?? null, {
       cls: 'meta', total: false,
       render: v => (v == null ? '' : nf.format(+v)),
       onCell: admin ? m => {
@@ -240,7 +257,7 @@ function tabla() {
     }),
   );
   body.append(el('tr', { class: 'meta' },
-    el('td', { class: 'name' }, 'CIERRE DEL MES'),
+    el('td', { class: 'name' }, 'Cierre del Mes'),
     M.map(m => {
       const c = state.meses.get(m)?.cerrado;
       const td = el('td', { class: 'cell' }, el('span', { class: admin ? 'lock' : '' }, c ? '🔒' : '🔓'));
@@ -268,6 +285,7 @@ function tabla() {
       const huerfanos = cs.filter(c => !c.tarjeta_id || !state.tarjetas.some(t => t.id === c.tarjeta_id));
       if (huerfanos.length) bloques.push({ nombre: '(sin tarjeta)', items: huerfanos });
       for (const { nombre: t, items } of bloques) {
+        if (state.filtro.size && !items.length) continue;
         body.append(el('tr', { class: 'sub' },
           el('td', { class: 'name' }, t),
           M.map(m => el('td', {}, fmt(items.reduce((s, c) => s + (val(c.id, m) || 0), 0)))),
@@ -279,14 +297,14 @@ function tabla() {
     }
     if (g.id === 'INGRESO') {
       body.append(
-        fila('% ganancias', m => state.meses.get(m)?.pct_ganancias ?? null, {
+        fila('% Ganancias', m => state.meses.get(m)?.pct_ganancias ?? null, {
           cls: 'meta', total: false,
           render: v => (v == null ? '' : Math.round(v * 100) + '%'),
-          onCell: admin ? m => askNumber(`% ganancias ${MESES[m - 1]} ${state.anio}`,
+          onCell: admin ? m => askNumber(`% Ganancias ${MESES[m - 1]} ${state.anio}`,
             Math.round((state.meses.get(m)?.pct_ganancias || 0) * 100), v => guardarMes(m, { pct_ganancias: v / 100 }),
             'Escribí el porcentaje, por ejemplo 24 para 24%. Se aplica sobre el SUELDO.') : null,
         }),
-        fila('Imp. ganancias', impGanancias, { cls: 'meta' }),
+        fila('Imp. Ganancias', impGanancias, { cls: 'meta' }),
       );
     }
   }
@@ -310,7 +328,7 @@ function filaConcepto(c) {
     return td;
   });
   return el('tr', {},
-    el('td', { class: 'name indent', title: c.nombre },
+    el('td', { class: 'name indent', title: c.nombre + ' · ' + (c.responsable || 'Familiar') },
       el('span', { class: admin ? 'lnk' : '', onclick: admin ? () => editarConcepto(c) : null }, c.nombre),
       usd ? el('span', { class: 'usd' }, ' US$') : null),
     celdas, el('td', { class: 'tot' }, fmt(total)));
@@ -375,12 +393,14 @@ function comboTarjetas(actual) {
   return el('select', {}, state.tarjetas.filter(t => t.activa || t.id === actual).map(t =>
     el('option', { value: t.id, selected: t.id === actual }, t.nombre)));
 }
+const comboResp = actual => el('select', {}, RESP.map(x => el('option', { value: x, selected: x === actual }, x)));
 const comboMoneda = actual => el('select', {}, ['ARS', 'USD'].map(x => el('option', { value: x, selected: x === actual }, x === 'ARS' ? 'Pesos (ARS)' : 'Dólares (USD)')));
 
 function agregarConcepto(grupo) {
   const nombre = el('input', { type: 'text', placeholder: 'Ej: Gimnasio' });
   const tarjeta = comboTarjetas(null);
   const moneda = comboMoneda('ARS');
+  const resp = comboResp(state.filtro.size === 1 ? [...state.filtro][0] : 'Familiar');
   const monto = el('input', { type: 'number', step: 'any', inputmode: 'decimal', placeholder: '0' });
   const desde = el('select', {}, rango(1, 12).map(m => el('option', { value: m }, MESES[m - 1])));
   const hasta = el('select', {}, rango(1, 12).map(m => el('option', { value: m, selected: m === 12 }, MESES[m - 1])));
@@ -390,6 +410,7 @@ function agregarConcepto(grupo) {
     field('Nombre', nombre),
     grupo === 'TARJETA' ? field('Tarjeta', tarjeta) : null,
     field('Moneda', moneda),
+    field('Responsable', resp),
     field('Monto mensual (en la moneda elegida)', monto),
     el('div', { class: 'row2' }, field('Desde', desde), field('Hasta', hasta)),
     el('div', { class: 'hint' }, 'Se carga como proyectado en los meses elegidos de ' + state.anio + '. Los montos en USD se muestran en pesos con la cotización de cada mes.')),
@@ -400,9 +421,9 @@ function agregarConcepto(grupo) {
         if (!n) { toast('Escribí un nombre'); return false; }
         const d = parseInt(desde.value, 10), h = parseInt(hasta.value, 10);
         if (h < d) { toast('"Hasta" no puede ser anterior a "Desde"'); return false; }
-        const orden = Math.max(0, ...deGrupo(grupo).map(c => c.orden)) + 1;
+        const orden = Math.max(0, ...todosGrupo(grupo).map(c => c.orden)) + 1;
         const { data, error } = await sb.from('conceptos')
-          .insert({ grupo, nombre: n, tarjeta_id: grupo === 'TARJETA' ? tarjeta.value : null, moneda: moneda.value, orden }).select().single();
+          .insert({ grupo, nombre: n, tarjeta_id: grupo === 'TARJETA' ? tarjeta.value : null, moneda: moneda.value, responsable: resp.value, orden }).select().single();
         if (error) { fail(error); return false; }
         const P = monto.value === '' ? 0 : parseFloat(monto.value);
         const filas = rango(d, h).map(mes => ({ concepto_id: data.id, anio: state.anio, mes, monto_proyectado: P, estado: 'proyectado' }));
@@ -433,6 +454,7 @@ function editarConcepto(c) {
   const nombre = el('input', { type: 'text', value: c.nombre });
   const tarjeta = comboTarjetas(c.tarjeta_id);
   const moneda = comboMoneda(c.moneda);
+  const resp = comboResp(c.responsable || 'Familiar');
   const hermanos = state.conceptos.filter(x => x.grupo === c.grupo && (x.tarjeta_id || '') === (c.tarjeta_id || ''));
   const idx = hermanos.findIndex(x => x.id === c.id);
   const mover = async dir => {
@@ -446,6 +468,7 @@ function editarConcepto(c) {
   modal('Editar concepto', el('div', {},
     field('Nombre', nombre), c.grupo === 'TARJETA' ? field('Tarjeta', tarjeta) : null,
     field('Moneda', moneda),
+    field('Responsable', resp),
     el('div', { class: 'hint' }, 'Si cambiás la moneda, los montos ya cargados no se convierten: se interpretan en la nueva moneda.'),
     el('div', { class: 'row2' },
       el('button', { class: 'btn', type: 'button', onclick: () => mover(-1) }, '▲ Subir'),
@@ -456,7 +479,7 @@ function editarConcepto(c) {
       { text: 'Guardar', kind: 'pri', run: async () => {
         const n = nombre.value.trim();
         if (!n) { toast('El nombre no puede quedar vacío'); return false; }
-        const upd = { nombre: n, moneda: moneda.value };
+        const upd = { nombre: n, moneda: moneda.value, responsable: resp.value };
         if (c.grupo === 'TARJETA') upd.tarjeta_id = tarjeta.value;
         const { error } = await sb.from('conceptos').update(upd).eq('id', c.id);
         if (error) { fail(error); return false; }
