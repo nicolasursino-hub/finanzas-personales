@@ -199,7 +199,11 @@ function alternarFiltro(r) {
 
 function render() {
   const app = $('#app');
-  const selAnio = el('select', { onchange: ev => cargarAnio(parseInt(ev.target.value, 10)) },
+  // Conserva la posición de la grilla al volver a dibujar (salvo al cambiar de año)
+  const previo = $('.wrap');
+  const pos = previo && !state.irArriba ? [previo.scrollTop, previo.scrollLeft] : [0, 0];
+  state.irArriba = false;
+  const selAnio = el('select', { onchange: ev => { state.irArriba = true; cargarAnio(parseInt(ev.target.value, 10)); } },
     state.anios.map(a => el('option', { value: a, selected: a === state.anio }, a)));
   const fila1 = el('div', { class: 'barrow' },
     el('h1', {}, 'Finanzas'), selAnio,
@@ -211,6 +215,8 @@ function render() {
     chip('Todos', state.filtro.size === 0, () => { state.filtro.clear(); render(); }),
     RESP.map(r => chip(r, state.filtro.has(r), () => alternarFiltro(r))));
   app.replaceChildren(el('div', { class: 'bar' }, fila1, filtros), el('div', { class: 'wrap' }, tabla()));
+  const nuevo = $('.wrap');
+  nuevo.scrollTop = pos[0]; nuevo.scrollLeft = pos[1];
 }
 
 function tabla() {
@@ -542,6 +548,7 @@ function nuevoAnio() {
         }
       }
       state.anios.push(nuevo);
+      state.irArriba = true;
       await cargarAnio(nuevo);
     } }]);
 }
