@@ -373,13 +373,14 @@ function tabla() {
     if (colapsado) continue;
 
     if (g.id === 'TARJETA') {
-      const bloques = state.tarjetas.filter(t => t.activa).map(t => ({ nombre: t.nombre, items: cs.filter(c => c.tarjeta_id === t.id) }));
+      const bloques = state.tarjetas.filter(t => t.activa).map(t => ({ tarjeta: t, nombre: t.nombre, items: cs.filter(c => c.tarjeta_id === t.id) }));
       const huerfanos = cs.filter(c => !c.tarjeta_id || !state.tarjetas.some(t => t.id === c.tarjeta_id));
       if (huerfanos.length) bloques.push({ nombre: '(sin tarjeta)', items: huerfanos });
-      for (const { nombre: t, items } of bloques) {
-        if (!items.length && !state.nuevos.has('t:' + (state.tarjetas.find(x => x.nombre === t)?.id))) continue;   // tarjeta sin consumos este año: se oculta (salvo la recién creada)
+      for (const { tarjeta, nombre: t, items } of bloques) {
+        if (!items.length && !state.nuevos.has('t:' + tarjeta?.id)) continue;   // tarjeta sin consumos este año: se oculta (salvo la recién creada)
         body.append(el('tr', { class: 'sub' },
-          el('td', { class: 'name' }, t),
+          el('td', { class: 'name', title: tarjeta && admin ? 'Tocá el nombre para editar la tarjeta' : null },
+            el('span', { class: tarjeta && admin ? 'lnk' : '', onclick: tarjeta && admin ? () => editarTarjeta(tarjeta) : null }, t)),
           M.map(m => el('td', {}, fmt(items.reduce((s, c) => s + (val(c.id, m) || 0), 0)))),
           el('td', { class: 'tot' }, fmt(M.reduce((s, m) => s + items.reduce((a, c) => a + (val(c.id, m) || 0), 0), 0)))));
         items.forEach(c => body.append(filaConcepto(c)));
@@ -561,6 +562,39 @@ function agregarTarjeta() {
       await recargar();
     } },
   ]);
+}
+
+function editarTarjeta(t) {
+  const nombre = el('input', { type: 'text', value: t.nombre });
+  const activas = state.tarjetas.filter(x => x.activa);
+  const idx = activas.findIndex(x => x.id === t.id);
+  const mover = async dir => {
+    const otra = activas[idx + dir];
+    if (!otra) return toast('Ya está en el extremo');
+    const a = await sb.from('tarjetas').update({ orden: otra.orden }).eq('id', t.id);
+    const b = await sb.from('tarjetas').update({ orden: t.orden }).eq('id', otra.id);
+    if (a.error || b.error) return fail(a.error || b.error);
+    closeModal(); await recargar();
+  };
+  modal('Editar tarjeta', el('div', {},
+    field('Nombre', nombre),
+    el('div', { class: 'hint' }, 'El nuevo nombre se actualiza en la Anual y en Saldos. Los conceptos y el historial no se tocan.'),
+    el('div', { class: 'row2' },
+      el('button', { class: 'btn', type: 'button', onclick: () => mover(-1) }, '▲ Subir'),
+      el('button', { class: 'btn', type: 'button', onclick: () => mover(1) }, '▼ Bajar'))),
+    [
+      { text: 'Cerrar' },
+      { text: 'Guardar', kind: 'pri', run: async () => {
+        const n = nombre.value.trim();
+        if (!n) { toast('El nombre no puede quedar vacío'); return false; }
+        if (state.tarjetas.some(x => x.id !== t.id && x.nombre.toLowerCase() === n.toLowerCase())) { toast('Ya existe una tarjeta con ese nombre'); return false; }
+        if (n !== t.nombre) {
+          const { error } = await sb.from('tarjetas').update({ nombre: n }).eq('id', t.id);
+          if (error) { fail(error); return false; }
+        }
+        await recargar();
+      } },
+    ]);
 }
 
 function editarConcepto(c) {
