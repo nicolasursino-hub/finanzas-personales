@@ -109,3 +109,9 @@ td.gcell .gdot.max{width:13px;height:13px;background:var(--pos);box-shadow:0 0 0
 td.gcell .gdot.min{width:13px;height:13px;background:var(--neg);box-shadow:0 0 0 3px rgba(180,35,24,.25)}
 tr.graf td.name{white-space:normal;line-height:1.2}
 tr.graf .rotulo{display:block;margin-left:14px;font-size:11px}
+
+/* Candado del mes */
+.cell .cerrado{color:var(--ink)}
+.cell .abierto{color:var(--pos)}
+.cell .lock{display:inline-flex;padding:2px 6px}
+.cell svg{display:block}

@@ -246,6 +246,17 @@ function alternarFiltro(r) {
   render();
 }
 
+// Candado dibujado (no emoji): se ve igual en cualquier celular. Cerrado = gris oscuro; abierto = verde con el arco levantado.
+function candado(cerrado) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const n = (tag, at) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(at)) e.setAttribute(k, v); return e; };
+  const svg = n('svg', { viewBox: '0 0 24 24', width: 20, height: 20 });
+  svg.append(
+    n('path', { d: cerrado ? 'M8 11V8a4 4 0 0 1 8 0v3' : 'M8 11V8a4 4 0 0 1 7.7-1.5', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.4, 'stroke-linecap': 'round' }),
+    n('rect', { x: 5, y: 11, width: 14, height: 10, rx: 2.2, fill: 'currentColor' }));
+  return svg;
+}
+
 function cambiarVista(v) { if (state.vista === v) return; state.vista = v; state.irArriba = true; render(); }
 
 function render() {
@@ -342,7 +353,7 @@ function tabla() {
       render: v => (v == null ? '' : nf.format(+v)),
       onCell: admin ? m => {
         const mes = state.meses.get(m);
-        if (mes?.cerrado) return toast('Mes cerrado: reabrilo (🔓) para cambiar la cotización');
+        if (mes?.cerrado) return toast('Mes cerrado: tocá el candado para reabrirlo y cambiar la cotización');
         askNumber(`Cotización ${MESES[m - 1]} ${state.anio}`, mes?.cotizacion_venta, v => guardarMes(m, { cotizacion_venta: v }),
           'Dólar oficial, cotización de venta.', true);
       } : null,
@@ -352,7 +363,7 @@ function tabla() {
     el('td', { class: 'name' }, 'Cierre del Mes'),
     M.map(m => {
       const c = state.meses.get(m)?.cerrado;
-      const td = el('td', { class: 'cell' }, el('span', { class: admin ? 'lock' : '' }, c ? '🔒' : '🔓'));
+      const td = el('td', { class: 'cell' }, el('span', { class: (admin ? 'lock ' : '') + (c ? 'cerrado' : 'abierto'), title: c ? 'Mes cerrado' : 'Mes abierto', 'aria-label': c ? 'Mes cerrado' : 'Mes abierto' }, candado(!!c)));
       if (admin) td.addEventListener('click', () => guardarMes(m, { cerrado: !c }));
       return td;
     }), el('td', { class: 'tot' })));
