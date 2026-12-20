@@ -18,6 +18,7 @@ const state = {
   colapsados: new Set(),
   filtro: new Set(),   // vista por responsable; vacío = todos (no se guarda: siempre abre en "Todos")
   vista: 'anual',      // 'anual' | 'saldos'
+  an: { ok: false, cargado: false, categorias: [], reglas: [], titulares: [], resumenes: [], consumos: [], sel: null, persona: '', abierta: null },
   nuevos: new Set(),   // conceptos agregados en esta sesión: se ven aunque todavía no tengan montos
   fuentes: [], fotos: [], fotoSaldos: new Map(), pagosSueltos: [], tarjetaMeses: new Map(), saldosOk: false,
   saldosMes: null, saldosAnio: null, fotoSel: null,
@@ -257,7 +258,7 @@ function candado(cerrado) {
   return svg;
 }
 
-function cambiarVista(v) { if (state.vista === v) return; state.vista = v; state.irArriba = true; render(); }
+function cambiarVista(v) { if (state.vista === v) return; state.vista = v; state.irArriba = true; render(); if (v === 'analisis') recargarAnalisis(); }
 
 function render() {
   const app = $('#app');
@@ -271,6 +272,7 @@ function render() {
     el('h1', {}, 'Finanzas'),
     chip('Anual', state.vista === 'anual', () => cambiarVista('anual')),
     chip('Saldos', state.vista === 'saldos', () => cambiarVista('saldos')),
+    chip('Análisis', state.vista === 'analisis', () => cambiarVista('analisis')),
     selAnio,
     esAdmin() ? el('button', { class: 'btn', onclick: nuevoAnio }, '+ Año') : null,
     el('span', { class: 'badge' }, esAdmin() ? 'Admin' : 'Solo lectura'),
@@ -280,7 +282,7 @@ function render() {
     chip('Todos', state.filtro.size === 0, () => { state.filtro.clear(); render(); }),
     RESP.map(r => chip(r, state.filtro.has(r), () => alternarFiltro(r))));
   const anual = state.vista === 'anual';
-  app.replaceChildren(el('div', { class: 'bar' }, fila1, anual ? filtros : null), el('div', { class: 'wrap' }, anual ? tabla() : vistaSaldos()));
+  app.replaceChildren(el('div', { class: 'bar' }, fila1, anual ? filtros : null), el('div', { class: 'wrap' }, anual ? tabla() : state.vista === 'saldos' ? vistaSaldos() : vistaAnalisis()));
   const nuevo = $('.wrap');
   nuevo.scrollTop = pos[0]; nuevo.scrollLeft = pos[1];
 }
@@ -1185,6 +1187,448 @@ function editarFuente(x) {
     field('Nombre', nombre), el('div', { class: 'row2' }, field('Tipo', tipo), field('Titular', titular)),
     x ? el('div', {}, el('div', { class: 'hint' }, '"Quitar" la oculta de las fotos nuevas pero conserva el historial. "Borrar…" elimina también sus saldos de todas las fotos.'), conf) : null),
     botones);
+}
+
+// ============ Análisis de resúmenes de tarjeta ============
+const sinTildes = s => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+const XLSX_URL = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
+
+// "$6.667.403,05" / "U$S-61,06" / "$-7.566.968,76" -> número (vacío = 0)
+function numeroAR(txt) {
+  const t = String(txt ?? '').replace(/U\$S|\$|\s/g, '');
+  if (!t || t === '-') return 0;
+  const n = parseFloat(t.replace(/\./g, '').replace(',', '.'));
+  return isFinite(n) ? n : 0;
+}
+const fechaAR = txt => { const m = String(txt ?? '').match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/); return m ? `${m[3]}-${p2(m[2])}-${p2(m[1])}` : null; };
+const redondear2 = n => Math.round(n * 100) / 100;
+
+// Nombre "limpio" del comercio: sin tildes ni mayúsculas, sin el prefijo de Mercado Pago y sin números de local o comprobante.
+// Sirve para agrupar y para comparar contra las reglas.
+function claveComercio(desc) {
+  const t = sinTildes(desc).toLowerCase().replace(/^\s*(merpago|mercpago)\*/, '').replace(/[*#]/g, ' ').trim();
+  const palabras = t.split(/\s+/).filter(w => {
+    if (!w) return false;
+    const digitos = (w.match(/\d/g) || []).length;
+    return !(digitos >= 2 || (digitos >= 1 && w.length <= 4));
+  });
+  return palabras.join(' ').trim() || t;
+}
+
+// Lee un resumen de Visa Santander (filas de la planilla) y devuelve los consumos, impuestos y totales. null = formato desconocido.
+function parsearResumen(filas) {
+  const f = filas.map(r => [0, 1, 2, 3, 4, 5].map(i => String(r[i] ?? '').trim()));
+  const buscar = re => f.findIndex(r => re.test(r[0]));
+  const iTar = buscar(/terminada en \d{4}/i), iCierre = buscar(/^fecha de cierre/i), iTot = buscar(/^total a pagar/i);
+  if (iTar < 0 || iCierre < 0 || iTot < 0 || !f[iCierre + 1] || !f[iTot + 1]) return null;
+  const out = { terminacion: f[iTar][0].match(/terminada en (\d{4})/i)[1], cierre: fechaAR(f[iCierre + 1][0]), vencimiento: fechaAR(f[iCierre + 1][1]),
+    totalArs: numeroAR(f[iTot + 1][0]), totalUsd: numeroAR(f[iTot + 1][1]), titulares: [], totalesTitular: [], lineas: [] };
+  if (!out.cierre) return null;
+  let sec = null, titular = null, fecha = null;
+  for (const [a, b, c, d, e, g] of f) {
+    if (/^aviso importante/i.test(a)) break;
+    if (/^pago de tarjeta y devoluciones/i.test(a)) { sec = 'ajustes'; titular = null; fecha = null; continue; }
+    const mt = a.match(/^(?:adicional de|tarjeta de)\s+(.+?)\s+-\s+/i);
+    if (mt) { sec = 'consumos'; titular = mt[1].trim(); fecha = null; if (!out.titulares.includes(titular)) out.titulares.push(titular); continue; }
+    if (/^otros conceptos/i.test(a)) { sec = 'otros'; continue; }
+    if (/^total de /i.test(a)) { if (sec === 'consumos') out.totalesTitular.push({ titular, ars: numeroAR(e), usd: numeroAR(g) }); sec = null; continue; }
+    if (!sec || /^fecha$/i.test(a) || /^descripci/i.test(a)) continue;
+    if (sec === 'otros') {
+      if (a && b) out.lineas.push({ tipo: 'IMPUESTO', titular: null, fecha: null, descripcion: a, comercio: claveComercio(a), cuota_nro: null, cuota_total: null, comprobante: '', ars: numeroAR(b), usd: 0 });
+      continue;
+    }
+    if (!b) continue;
+    const ars = numeroAR(e), usd = numeroAR(g);
+    if (!ars && !usd) continue;
+    if (a) fecha = fechaAR(a);
+    if (sec === 'ajustes' && /^su pago/i.test(b)) continue;   // pago del resumen anterior: no forma parte del total a pagar
+    const mc = c.match(/(\d+)\s+de\s+(\d+)/i);
+    out.lineas.push({ tipo: sec === 'ajustes' ? 'AJUSTE' : 'CONSUMO', titular, fecha, descripcion: b, comercio: claveComercio(b),
+      cuota_nro: mc ? +mc[1] : null, cuota_total: mc ? +mc[2] : null, comprobante: d === '-' ? '' : d, ars, usd });
+  }
+  out.sumaArs = redondear2(out.lineas.reduce((s, l) => s + l.ars, 0));
+  out.sumaUsd = redondear2(out.lineas.reduce((s, l) => s + l.usd, 0));
+  out.difArs = redondear2(out.sumaArs - out.totalArs);
+  out.difUsd = redondear2(out.sumaUsd - out.totalUsd);
+  return out;
+}
+
+// Categoría de una línea: los impuestos y ajustes van a "Impuestos y cargos"; el resto, según la regla más larga que coincida
+function categoriaPara(l, reglas, cats) {
+  if (l.tipo !== 'CONSUMO') return cats.find(c => c.nombre === 'Impuestos y cargos')?.id || null;
+  const clave = claveComercio(l.descripcion);
+  const orden = [...reglas].sort((x, y) => y.palabra.length - x.palabra.length);
+  return orden.find(r => clave.includes(r.palabra))?.categoria_id || null;
+}
+
+function cargarScript(url) {
+  if (window.XLSX) return Promise.resolve();
+  return new Promise((ok, mal) => { const s = document.createElement('script'); s.src = url; s.onload = ok; s.onerror = () => mal(new Error('no se pudo cargar el lector de Excel')); document.head.append(s); });
+}
+function filasCSV(texto) {
+  const sep = (texto.split('\n')[0].match(/;/g) || []).length > (texto.split('\n')[0].match(/,/g) || []).length ? ';' : ',';
+  return texto.split(/\r?\n/).map(l => { const r = []; let cur = '', q = false;
+    for (const ch of l) { if (ch === '"') q = !q; else if (ch === sep && !q) { r.push(cur); cur = ''; } else cur += ch; }
+    r.push(cur); return r; });
+}
+async function leerArchivoTabla(file) {
+  if (/\.csv$/i.test(file.name)) return filasCSV(await file.text());
+  await cargarScript(XLSX_URL);
+  const wb = window.XLSX.read(await file.arrayBuffer(), { type: 'array' });
+  return window.XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: false, defval: '' });
+}
+
+// ---- datos ----
+const an = () => state.an;
+async function cargarAnalisis() {
+  const a = an();
+  try {
+    const [ca, re, ti, rs, co] = await Promise.all([
+      fetchAll(() => sb.from('categorias').select('*').order('orden')),
+      fetchAll(() => sb.from('reglas_categoria').select('*').order('id')),
+      fetchAll(() => sb.from('titulares').select('*').order('nombre')),
+      fetchAll(() => sb.from('resumenes').select('*').order('id')),
+      fetchAll(() => sb.from('consumos').select('*').order('id')),
+    ]);
+    Object.assign(a, { categorias: ca, reglas: re, titulares: ti, resumenes: rs, consumos: co, ok: true });
+    if (!a.sel || !rs.some(r => r.id === a.sel)) a.sel = [...rs].sort((x, y) => (x.fecha_cierre < y.fecha_cierre ? 1 : -1))[0]?.id || null;
+  } catch (e) { console.warn('Análisis no disponible', e); a.ok = false; }
+  a.cargado = true;
+}
+const recargarAnalisis = async () => { await cargarAnalisis(); render(); };
+const personaDe = c => (c.titular ? (an().titulares.find(t => t.nombre === c.titular)?.responsable || 'Familiar') : '');
+const resumenDe = c => an().resumenes.find(r => r.id === c.resumen_id);
+const enPesos = c => +c.ars + +c.usd * (+resumenDe(c)?.cotizacion || 0);
+const pasaPersona = c => !an().persona || (c.titular && personaDe(c) === an().persona);
+const nombreResumen = r => `${state.tarjetas.find(t => t.id === r.tarjeta_id)?.nombre || 'Tarjeta'} · vence ${fechaLarga(r.fecha_vencimiento || r.fecha_cierre)}`;
+const sumarMes = (anio, mes, k) => { const t = anio * 12 + (mes - 1) + k; return Math.floor(t / 12) * 100 + (t % 12) + 1; };
+const etiquetaMes = ym => `${MESES[(ym % 100) - 1]} ${Math.floor(ym / 100)}`;
+
+function cuotasPendientes() {
+  const ultimo = new Map();
+  for (const r of an().resumenes) { const p = ultimo.get(r.tarjeta_id); if (!p || r.fecha_cierre > p.fecha_cierre) ultimo.set(r.tarjeta_id, r); }
+  const detalle = [], meses = new Map();
+  for (const r of ultimo.values()) {
+    for (const c of an().consumos.filter(x => x.resumen_id === r.id && x.cuota_total > x.cuota_nro && pasaPersona(x))) {
+      const restan = c.cuota_total - c.cuota_nro, monto = enPesos(c);
+      detalle.push({ r, c, restan, monto, termina: sumarMes(r.anio, r.mes, restan) });
+      for (let k = 1; k <= restan; k++) { const ym = sumarMes(r.anio, r.mes, k); meses.set(ym, (meses.get(ym) || 0) + monto); }
+    }
+  }
+  detalle.sort((x, y) => y.monto - x.monto);
+  return { detalle, meses: [...meses.entries()].sort((x, y) => x[0] - y[0]) };
+}
+
+// ---- pantalla ----
+function vistaAnalisis() {
+  const admin = esAdmin(), a = an();
+  if (!a.cargado) return el('div', { class: 'saldos' }, el('div', { class: 'card' }, 'Cargando…'));
+  if (!a.ok) return el('div', { class: 'saldos' }, el('div', { class: 'card' },
+    'Todavía falta crear las tablas de Análisis: ejecutá migracion_analisis.sql en el SQL Editor de Supabase y recargá la página.'));
+  const res = a.resumenes.find(r => r.id === a.sel);
+  const ordenados = [...a.resumenes].sort((x, y) => (x.fecha_cierre < y.fecha_cierre ? 1 : -1));
+  const ctrl = el('div', { class: 'ctrl' },
+    ordenados.length ? el('select', { onchange: ev => { a.sel = ev.target.value; a.abierta = null; render(); } },
+      ordenados.map(r => el('option', { value: r.id, selected: r.id === a.sel }, nombreResumen(r)))) : null,
+    el('select', { title: 'Ver los consumos de una persona', onchange: ev => { a.persona = ev.target.value; render(); } },
+      el('option', { value: '' }, 'Persona: todas'), RESP.map(p => el('option', { value: p, selected: a.persona === p }, p))),
+    admin ? el('button', { class: 'btn pri', onclick: cargarResumen }, '+ Cargar resumen') : null,
+    admin ? el('button', { class: 'btn', onclick: gestionarCategorias }, 'Categorías') : null,
+    admin ? el('button', { class: 'btn', onclick: gestionarReglas }, 'Reglas') : null,
+    admin && res ? el('button', { class: 'btn', onclick: () => eliminarResumen(res) }, 'Eliminar resumen') : null);
+  if (!res) return el('div', { class: 'saldos' }, ctrl, el('div', { class: 'card' }, el('h3', {}, 'Análisis de tarjetas'),
+    el('div', { class: 'hint' }, admin ? 'Todavía no cargaste ningún resumen. Tocá "+ Cargar resumen" y elegí el Excel que descargás del banco.' : 'Todavía no hay resúmenes cargados.')));
+
+  const propios = a.consumos.filter(c => c.resumen_id === res.id);
+  const filtrados = propios.filter(pasaPersona);
+  const cot = +res.cotizacion || 0;
+  const tarjeta = state.tarjetas.find(t => t.id === res.tarjeta_id);
+  const sumaA = redondear2(propios.reduce((s, c) => s + +c.ars, 0)), sumaU = redondear2(propios.reduce((s, c) => s + +c.usd, 0));
+  const okTotal = Math.abs(sumaA - +res.total_ars) < 0.05 && Math.abs(sumaU - +res.total_usd) < 0.05;
+
+  const cab = el('div', { class: 'card' }, el('h3', {}, 'Resumen ' + (tarjeta ? tarjeta.nombre : '')),
+    el('div', { class: 'kv' }, el('span', {}, 'Cierre / vencimiento'), el('b', {}, `${fechaLarga(res.fecha_cierre)} / ${res.fecha_vencimiento ? fechaLarga(res.fecha_vencimiento) : '–'}`)),
+    el('div', { class: 'kv' }, el('span', {}, 'Total a pagar'), el('b', {}, `${$ars(+res.total_ars)} + ${$usd(+res.total_usd)}`)),
+    el('div', { class: 'kv' }, el('span', {}, 'Dólar para convertir'), el('b', {}, cot ? nf.format(cot) : 'sin cargar')),
+    el('div', { class: 'estado ' + (okTotal ? 'bien' : 'mal') }, okTotal ? '✓ Los consumos cargados suman exactamente el total del resumen.'
+      : `⚠ Los consumos cargados difieren del total: ${$ars(sumaA - +res.total_ars)} y ${$usd(sumaU - +res.total_usd)}.`));
+
+  // --- gasto por categoría del resumen elegido ---
+  const grupos = new Map();
+  for (const c of filtrados) { const k = c.categoria_id || 'null'; const g = grupos.get(k) || { k, lineas: [], total: 0 }; g.lineas.push(c); g.total += enPesos(c); grupos.set(k, g); }
+  const lista = [...grupos.values()].sort((x, y) => y.total - x.total);
+  const totalGral = lista.reduce((s, g) => s + g.total, 0);
+  const maxG = Math.max(1, ...lista.map(g => Math.abs(g.total)));
+  const filasCat = lista.flatMap(g => {
+    const nombre = g.k === 'null' ? 'Sin clasificar' : (a.categorias.find(c => c.id === g.k)?.nombre || '?');
+    const abierta = a.abierta === g.k;
+    const fila = el('tr', { class: 'hrow' + (g.k === 'null' ? ' sinclas' : ''), onclick: () => { a.abierta = abierta ? null : g.k; render(); } },
+      el('td', { class: 'l' }, (abierta ? '▾ ' : '▸ ') + nombre, el('span', { class: 'mut' }, ` · ${g.lineas.length}`)),
+      el('td', { class: 'ibarra' }, el('div', { class: 'ibar', style: `width:${Math.max(2, Math.round(Math.abs(g.total) / maxG * 100))}%` })),
+      el('td', {}, nf.format(g.total)), el('td', { class: 'mut' }, totalGral ? Math.round(g.total / totalGral * 100) + '%' : ''));
+    if (!abierta) return [fila];
+    const det = [...g.lineas].sort((x, y) => (x.fecha || '') < (y.fecha || '') ? -1 : 1).map(c => el('tr', { class: 'det' },
+      el('td', { class: 'l', colspan: 2 }, (c.fecha ? fechaCorta(c.fecha) + '  ' : ''),
+        el('span', { class: admin && c.tipo === 'CONSUMO' ? 'lnk' : '', onclick: admin && c.tipo === 'CONSUMO' ? ev => { ev.stopPropagation(); asignarCategoria([c], claveComercio(c.descripcion) || c.descripcion); } : null }, c.descripcion.trim()),
+        c.cuota_total ? el('span', { class: 'mut' }, ` · cuota ${c.cuota_nro} de ${c.cuota_total}`) : null),
+      el('td', {}, +c.ars ? nf.format(+c.ars) : (+c.usd ? 'US$ ' + nf2.format(+c.usd) : '')), el('td', {})));
+    return [fila, ...det];
+  });
+  const gasto = el('div', { class: 'card' }, el('h3', {}, 'Gasto por categoría', el('span', { class: 'mut' }, a.persona ? ` · solo ${a.persona}` : '')),
+    filasCat.length ? el('div', { class: 'tscroll' }, el('table', { class: 'mini' },
+      el('thead', {}, el('tr', {}, el('th', { class: 'l' }, 'Categoría'), el('th', {}), el('th', {}, 'Total $'), el('th', {}, '%'))),
+      el('tbody', {}, filasCat, el('tr', { class: 'tot' }, el('td', { class: 'l' }, 'Total'), el('td'), el('td', {}, nf.format(totalGral)), el('td'))))) : el('div', { class: 'hint' }, 'No hay consumos para esta selección.'),
+    el('div', { class: 'hint' }, 'Los dólares se pasan a pesos con el dólar del resumen.' + (a.persona ? ' Con una persona elegida no se incluyen impuestos ni ajustes del resumen.' : '') + (admin ? ' Tocá un consumo para cambiarle la categoría.' : '')));
+
+  // --- comercios sin clasificar (de todos los resúmenes) ---
+  const sin = new Map();
+  for (const c of a.consumos.filter(x => !x.categoria_id && x.tipo === 'CONSUMO' && pasaPersona(x))) {
+    const k = claveComercio(c.descripcion) || c.descripcion; const g = sin.get(k) || { k, lineas: [], total: 0 }; g.lineas.push(c); g.total += enPesos(c); sin.set(k, g);
+  }
+  const sinLista = [...sin.values()].sort((x, y) => Math.abs(y.total) - Math.abs(x.total));
+  const sinCard = !sinLista.length ? null : el('div', { class: 'card' }, el('h3', {}, `Comercios sin clasificar (${sinLista.length})`),
+    el('div', { class: 'tscroll lim' }, el('table', { class: 'mini' }, el('tbody', {}, sinLista.map(g => el('tr', {},
+      el('td', { class: 'l' }, g.k, el('span', { class: 'mut' }, ` · ${g.lineas.length} ${g.lineas.length === 1 ? 'consumo' : 'consumos'}`)),
+      el('td', {}, nf.format(g.total)),
+      el('td', {}, admin ? el('button', { class: 'btn small', onclick: () => asignarCategoria(g.lineas, g.k) }, 'Asignar') : '')))))),
+    el('div', { class: 'hint' }, 'Al asignar una categoría podés dejar la regla guardada: los próximos resúmenes se clasifican solos.'));
+
+  // --- evolución por categoría y mes ---
+  const porMes = new Map();
+  for (const r of a.resumenes) { const ym = r.anio * 100 + r.mes; if (!porMes.has(ym)) porMes.set(ym, []); porMes.get(ym).push(r.id); }
+  const cols = [...porMes.keys()].sort((x, y) => x - y).slice(-12);
+  const celdas = new Map();   // categoria -> ym -> total
+  for (const c of a.consumos.filter(pasaPersona)) {
+    const r = resumenDe(c); if (!r) continue; const ym = r.anio * 100 + r.mes; if (!cols.includes(ym)) continue;
+    const k = c.categoria_id || 'null'; if (!celdas.has(k)) celdas.set(k, new Map()); celdas.get(k).set(ym, (celdas.get(k).get(ym) || 0) + enPesos(c));
+  }
+  const filasEv = [...celdas.entries()].map(([k, m]) => ({ k, m, tot: [...m.values()].reduce((s, v) => s + v, 0) })).sort((x, y) => y.tot - x.tot);
+  const maxGlobal = Math.max(1, ...filasEv.flatMap(f => [...f.m.values()].map(Math.abs)));
+  const evol = el('div', { class: 'card' }, el('h3', {}, 'Evolución por categoría y mes', el('span', { class: 'mut' }, ' · según el mes de vencimiento')),
+    cols.length ? el('div', { class: 'tscroll' }, el('table', { class: 'mini evol' },
+      el('thead', {}, el('tr', {}, el('th', { class: 'l' }, 'Categoría'), cols.map(ym => el('th', {}, etiquetaMes(ym))))),
+      el('tbody', {}, filasEv.map(({ k, m }) => { const mx = cols.length > 1 ? Math.max(1, ...[...m.values()].map(Math.abs)) : maxGlobal;
+          return el('tr', {}, el('td', { class: 'l' }, k === 'null' ? 'Sin clasificar' : (a.categorias.find(c => c.id === k)?.nombre || '?')),
+            cols.map(ym => { const v = m.get(ym); return el('td', { class: 'heat', style: v ? `background:rgba(15,118,110,${(0.08 + 0.42 * Math.min(1, Math.abs(v) / mx)).toFixed(2)})` : '' }, v ? nf.format(v) : ''); })); }),
+        el('tr', { class: 'tot' }, el('td', { class: 'l' }, 'Total'), cols.map(ym => el('td', {}, nf.format(filasEv.reduce((s, f) => s + (f.m.get(ym) || 0), 0)))))))) : el('div', { class: 'hint' }, 'Todavía no hay datos.'),
+    el('div', { class: 'hint' }, 'Con más resúmenes cargados se ve cómo cambia cada categoría de un mes a otro.'));
+
+  // --- cuotas pendientes ---
+  const cp = cuotasPendientes();
+  const cuotas = el('div', { class: 'card' }, el('h3', {}, 'Cuotas pendientes', el('span', { class: 'mut' }, ' · según el último resumen de cada tarjeta')),
+    cp.detalle.length ? el('div', {},
+      el('div', { class: 'tscroll' }, el('table', { class: 'mini' },
+        el('thead', {}, el('tr', {}, el('th', { class: 'l' }, 'Mes'), el('th', {}, 'Cuotas a pagar'))),
+        el('tbody', {}, cp.meses.map(([ym, v]) => el('tr', {}, el('td', { class: 'l' }, etiquetaMes(ym)), el('td', {}, nf.format(v))))))),
+      el('div', { class: 'tscroll', style: 'margin-top:10px' }, el('table', { class: 'mini' },
+        el('thead', {}, el('tr', {}, el('th', { class: 'l' }, 'Compra'), el('th', {}, 'Cuota'), el('th', {}, 'Restan'), el('th', {}, 'Monto'), el('th', {}, 'Termina'))),
+        el('tbody', {}, cp.detalle.map(({ c, restan, monto, termina }) => el('tr', {},
+          el('td', { class: 'l' }, c.descripcion.trim(), el('span', { class: 'mut' }, ' · ' + (state.tarjetas.find(t => t.id === resumenDe(c).tarjeta_id)?.nombre || ''))),
+          el('td', {}, `${c.cuota_nro} de ${c.cuota_total}`), el('td', {}, restan), el('td', {}, nf.format(monto)), el('td', {}, etiquetaMes(termina)))))))) :
+      el('div', { class: 'hint' }, 'No hay compras en cuotas pendientes en el último resumen.'),
+    el('div', { class: 'hint' }, 'Es lo que ya está comprometido para los próximos meses; no incluye compras nuevas.'));
+
+  return el('div', { class: 'saldos' }, ctrl, cab, gasto, sinCard, evol, cuotas);
+}
+
+// ---- cargar un resumen ----
+function cargarResumen() {
+  const inp = el('input', { type: 'file', accept: '.xlsx,.xls,.csv' });
+  modal('Cargar resumen de tarjeta', el('div', {},
+    field('Archivo del resumen (Excel o CSV)', inp),
+    el('div', { class: 'hint' }, 'Por ahora se reconoce el formato de la Visa Santander; las demás tarjetas se suman cuando tengamos un ejemplo. El archivo se lee en tu navegador y no se sube a ningún lado: solo se guardan los consumos.')),
+    [{ text: 'Cancelar' }, { text: 'Leer archivo', kind: 'pri', run: async () => {
+      const f = inp.files[0];
+      if (!f) { toast('Elegí un archivo'); return false; }
+      let filas;
+      try { filas = await leerArchivoTabla(f); } catch (e) { toast('No pude leer el archivo: ' + e.message); return false; }
+      await importarDesdeFilas(filas, f.name);
+      return false;
+    } }]);
+}
+
+async function importarDesdeFilas(filas, nombreArchivo) {
+  const a = an();
+  const res = parsearResumen(filas);
+  if (!res || !res.lineas.length) { toast('No reconocí el formato: por ahora solo la Visa Santander'); return; }
+  const ven = res.vencimiento || res.cierre;
+  const anio = +ven.slice(0, 4), mes = +ven.slice(5, 7);
+  const comboT = el('select', {}, el('option', { value: '' }, '— elegí la tarjeta —'),
+    state.tarjetas.filter(t => t.activa).map(t => el('option', { value: t.id, selected: t.terminacion === res.terminacion }, t.nombre)));
+  const mapas = res.titulares.map(n => ({ n, sel: el('select', {}, el('option', { value: '' }, '— ¿quién es? —'),
+    RESP.map(p => el('option', { value: p, selected: a.titulares.find(t => t.nombre === n)?.responsable === p }, p))) }));
+  const cotI = el('input', { type: 'number', step: 'any', inputmode: 'decimal',
+    value: (anio === state.anio ? state.meses.get(mes)?.cotizacion_venta : null) ?? [...state.fotos].sort((x, y) => (x.fecha < y.fecha ? 1 : -1))[0]?.cotizacion ?? '' });
+  const infoC = el('div', { class: 'hint' }, 'Dólar oficial (venta) para pasar a pesos los consumos en dólares.');
+  const existe = () => a.resumenes.find(r => r.tarjeta_id === comboT.value && r.fecha_cierre === res.cierre);
+  const reemplazar = el('input', { type: 'checkbox' });
+  const sinClas = res.lineas.filter(l => l.tipo === 'CONSUMO' && !categoriaPara(l, a.reglas, a.categorias)).length;
+  const dif = res.difArs || res.difUsd;
+  modal('Resumen listo para cargar', el('div', {},
+    el('div', { class: 'kv' }, el('span', {}, 'Tarjeta terminada en'), el('b', {}, res.terminacion)),
+    el('div', { class: 'kv' }, el('span', {}, 'Cierre / vencimiento'), el('b', {}, `${fechaLarga(res.cierre)} / ${fechaLarga(ven)}`)),
+    el('div', { class: 'kv' }, el('span', {}, 'Total a pagar'), el('b', {}, `${$ars(res.totalArs)} + ${$usd(res.totalUsd)}`)),
+    el('div', { class: 'kv' }, el('span', {}, 'Renglones leídos'), el('b', {}, `${res.lineas.length} (${sinClas} comercios a clasificar)`)),
+    el('div', { class: 'estado ' + (dif ? 'mal' : 'bien') }, dif ? `⚠ Lo leído difiere del total: ${$ars(res.difArs)} y ${$usd(res.difUsd)}. Revisá el archivo antes de importar.` : '✓ Lo leído suma exactamente el total a pagar.'),
+    field('Tarjeta de la app', comboT),
+    mapas.map(m => field('Titular: ' + m.n, m.sel)),
+    field('Dólar oficial venta', cotI), botonCotizacion(cotI, infoC), infoC,
+    el('label', { class: 'check' }, reemplazar, 'Si ya cargué este resumen, reemplazarlo')),
+    [{ text: 'Cancelar' }, { text: 'Importar', kind: 'pri', run: async () => {
+      if (!comboT.value) { toast('Elegí a qué tarjeta corresponde'); return false; }
+      if (mapas.some(m => !m.sel.value)) { toast('Indicá quién es cada titular'); return false; }
+      const cotz = cotI.value === '' ? null : parseFloat(cotI.value);
+      if (res.lineas.some(l => l.usd) && !cotz) { toast('Falta el dólar para convertir los consumos en dólares'); return false; }
+      const ex = existe();
+      if (ex && !reemplazar.checked) { toast('Ese resumen ya está cargado: tildá "reemplazarlo" si querés volver a importarlo'); return false; }
+      if (ex) { const r = await sb.from('resumenes').delete().eq('id', ex.id); if (r.error) { fail(r.error); return false; } }
+      const rt = await sb.from('titulares').upsert(mapas.map(m => ({ nombre: m.n, responsable: m.sel.value })), { onConflict: 'nombre' });
+      if (rt.error) { fail(rt.error); return false; }
+      const tj = state.tarjetas.find(t => t.id === comboT.value);
+      if (tj && tj.terminacion !== res.terminacion) { const r = await sb.from('tarjetas').update({ terminacion: res.terminacion }).eq('id', tj.id); if (r.error) { fail(r.error); return false; } }
+      const rr = await sb.from('resumenes').insert({ tarjeta_id: comboT.value, anio, mes, fecha_cierre: res.cierre, fecha_vencimiento: res.vencimiento,
+        total_ars: res.totalArs, total_usd: res.totalUsd, cotizacion: cotz, archivo: nombreArchivo }).select().single();
+      if (rr.error) { fail(rr.error); return false; }
+      const filasDb = res.lineas.map((l, i) => ({ resumen_id: rr.data.id, linea: i + 1, titular: l.titular, fecha: l.fecha, descripcion: l.descripcion, comercio: l.comercio,
+        cuota_nro: l.cuota_nro, cuota_total: l.cuota_total, comprobante: l.comprobante, ars: l.ars, usd: l.usd, tipo: l.tipo, categoria_id: categoriaPara(l, a.reglas, a.categorias) }));
+      for (let i = 0; i < filasDb.length; i += 200) {
+        const r = await sb.from('consumos').insert(filasDb.slice(i, i + 200));
+        if (r.error) { fail(r.error); return false; }
+      }
+      a.sel = rr.data.id; a.abierta = null;
+      await recargar();           // refresca tarjetas (terminación)
+      await recargarAnalisis();
+      toast(sinClas ? `Resumen cargado. Quedaron ${sinClas} consumos sin clasificar: asignales categoría abajo.` : 'Resumen cargado y clasificado.');
+    } }]);
+}
+
+function eliminarResumen(r) {
+  modal('Eliminar resumen', el('div', {}, `Se borra el resumen ${nombreResumen(r)} con todos sus consumos. Esto no se puede deshacer.`), [
+    { text: 'Cancelar' },
+    { text: 'Eliminar', kind: 'danger', run: async () => {
+      const { error } = await sb.from('resumenes').delete().eq('id', r.id);
+      if (error) { fail(error); return false; }
+      an().sel = null; await recargarAnalisis();
+    } }]);
+}
+
+// ---- categorías y reglas ----
+const comboCategorias = sel => el('select', {}, el('option', { value: '' }, '— Sin clasificar —'),
+  an().categorias.map(c => el('option', { value: c.id, selected: c.id === sel }, c.nombre)));
+
+async function aplicarCategoria(ids, categoriaId) {
+  for (let i = 0; i < ids.length; i += 100) {
+    const { error } = await sb.from('consumos').update({ categoria_id: categoriaId }).in('id', ids.slice(i, i + 100));
+    if (error) return error;
+  }
+  return null;
+}
+
+function asignarCategoria(lineas, clave) {
+  const a = an();
+  const cat = comboCategorias(lineas.length === 1 ? lineas[0].categoria_id : null);
+  const palabra = el('input', { type: 'text', value: clave });
+  const aplicar = el('input', { type: 'checkbox', checked: true });
+  modal('Asignar categoría', el('div', {},
+    el('div', {}, el('b', {}, clave), el('span', { class: 'mut' }, ` · ${lineas.length} ${lineas.length === 1 ? 'consumo' : 'consumos'}`)),
+    field('Categoría', cat),
+    field('Palabra del comercio para la regla', palabra),
+    el('label', { class: 'check' }, aplicar, 'Recordarlo: aplicar a todos los consumos parecidos y a los próximos resúmenes'),
+    el('div', { class: 'hint' }, 'Sin tildar, el cambio vale solo para lo que tocaste.')),
+    [{ text: 'Cancelar' }, { text: 'Guardar', kind: 'pri', run: async () => {
+      const catId = cat.value || null;
+      let ids = lineas.map(l => l.id);
+      if (aplicar.checked && catId) {
+        const p = sinTildes(palabra.value).toLowerCase().trim();
+        if (p.length < 3) { toast('La palabra de la regla es muy corta'); return false; }
+        const r = await sb.from('reglas_categoria').upsert({ palabra: p, categoria_id: catId }, { onConflict: 'palabra' });
+        if (r.error) { fail(r.error); return false; }
+        ids = [...new Set([...ids, ...a.consumos.filter(c => c.tipo === 'CONSUMO' && !c.categoria_id && claveComercio(c.descripcion).includes(p)).map(c => c.id)])];
+      }
+      const err = await aplicarCategoria(ids, catId);
+      if (err) { fail(err); return false; }
+      await recargarAnalisis();
+    } }]);
+}
+
+function gestionarCategorias() {
+  const a = an();
+  const fila = c => el('div', { class: 'frow' },
+    el('span', {}, c.nombre, el('span', { class: 'mut' }, ` · ${a.consumos.filter(x => x.categoria_id === c.id).length} consumos`)),
+    el('button', { class: 'btn small', onclick: () => editarCategoria(c) }, 'Editar'));
+  modal('Categorías', el('div', { class: 'lim' }, a.categorias.map(fila)),
+    [{ text: 'Cerrar' }, { text: '+ Categoría', kind: 'pri', run: async () => { editarCategoria(null); return false; } }]);
+}
+function editarCategoria(c) {
+  const a = an();
+  const nombre = el('input', { type: 'text', value: c ? c.nombre : '', placeholder: 'Ej: Regalos' });
+  const conf = el('input', { type: 'text', placeholder: 'Escribí BORRAR para eliminarla' });
+  const volver = async () => { gestionarCategorias(); return false; };
+  const botones = [{ text: 'Volver', run: volver }];
+  if (c) botones.push({ text: 'Eliminar…', kind: 'danger', run: async () => {
+    if (conf.value.trim().toUpperCase() !== 'BORRAR') { toast('Escribí BORRAR para confirmar'); return false; }
+    const { error } = await sb.from('categorias').delete().eq('id', c.id);
+    if (error) { fail(error); return false; }
+    await cargarAnalisis(); render(); return volver();
+  } });
+  botones.push({ text: 'Guardar', kind: 'pri', run: async () => {
+    const n = nombre.value.trim();
+    if (!n) { toast('Escribí un nombre'); return false; }
+    if (a.categorias.some(x => x.nombre.toLowerCase() === n.toLowerCase() && (!c || x.id !== c.id))) { toast('Ya existe una categoría con ese nombre'); return false; }
+    const r = c ? await sb.from('categorias').update({ nombre: n }).eq('id', c.id)
+      : await sb.from('categorias').insert({ nombre: n, orden: Math.max(0, ...a.categorias.map(x => x.orden)) + 1 });
+    if (r.error) { fail(r.error); return false; }
+    await cargarAnalisis(); render(); return volver();
+  } });
+  modal(c ? 'Editar categoría' : 'Nueva categoría', el('div', {}, field('Nombre', nombre),
+    c ? el('div', {}, el('div', { class: 'hint' }, 'Al eliminarla, sus consumos quedan sin clasificar y se borran sus reglas.'), conf) : null), botones);
+}
+
+function gestionarReglas() {
+  const a = an();
+  const filtro = el('input', { type: 'text', placeholder: 'Buscar…' });
+  const lista = el('div', { class: 'lim' });
+  const pintar = () => {
+    const q = sinTildes(filtro.value).toLowerCase().trim();
+    lista.replaceChildren(...[...a.reglas].filter(r => !q || r.palabra.includes(q) || (a.categorias.find(c => c.id === r.categoria_id)?.nombre || '').toLowerCase().includes(q))
+      .sort((x, y) => x.palabra.localeCompare(y.palabra)).map(r => el('div', { class: 'frow' },
+        el('span', {}, r.palabra, el('span', { class: 'mut' }, ' → ' + (a.categorias.find(c => c.id === r.categoria_id)?.nombre || '?'))),
+        el('button', { class: 'btn small', onclick: () => editarRegla(r) }, 'Editar'))));
+  };
+  filtro.oninput = pintar; pintar();
+  modal('Reglas de clasificación', el('div', {}, filtro, lista,
+    el('div', { class: 'hint' }, 'Cada regla dice: si el comercio contiene esta palabra, va a esa categoría. Se usa la palabra más larga que coincida.')),
+    [{ text: 'Cerrar' },
+      { text: 'Aplicar a sin clasificar', run: async () => {
+        const ids = new Map();
+        for (const c of a.consumos.filter(x => x.tipo === 'CONSUMO' && !x.categoria_id)) { const k = categoriaPara(c, a.reglas, a.categorias); if (k) { if (!ids.has(k)) ids.set(k, []); ids.get(k).push(c.id); } }
+        for (const [k, lst] of ids) { const err = await aplicarCategoria(lst, k); if (err) { fail(err); return false; } }
+        await recargarAnalisis(); toast([...ids.values()].reduce((s, l) => s + l.length, 0) + ' consumos clasificados');
+      } },
+      { text: '+ Regla', kind: 'pri', run: async () => { editarRegla(null); return false; } }]);
+}
+function editarRegla(r) {
+  const a = an();
+  const palabra = el('input', { type: 'text', value: r ? r.palabra : '', placeholder: 'Ej: farmacity' });
+  const cat = el('select', {}, a.categorias.map(c => el('option', { value: c.id, selected: r && r.categoria_id === c.id }, c.nombre)));
+  const volver = async () => { gestionarReglas(); return false; };
+  const botones = [{ text: 'Volver', run: volver }];
+  if (r) botones.push({ text: 'Eliminar', kind: 'danger', run: async () => {
+    const { error } = await sb.from('reglas_categoria').delete().eq('id', r.id);
+    if (error) { fail(error); return false; }
+    await cargarAnalisis(); render(); return volver();
+  } });
+  botones.push({ text: 'Guardar', kind: 'pri', run: async () => {
+    const p = sinTildes(palabra.value).toLowerCase().trim();
+    if (p.length < 3) { toast('La palabra es muy corta'); return false; }
+    if (a.reglas.some(x => x.palabra === p && (!r || x.id !== r.id))) { toast('Ya hay una regla con esa palabra'); return false; }
+    const x = r ? await sb.from('reglas_categoria').update({ palabra: p, categoria_id: cat.value }).eq('id', r.id)
+      : await sb.from('reglas_categoria').insert({ palabra: p, categoria_id: cat.value });
+    if (x.error) { fail(x.error); return false; }
+    await cargarAnalisis(); render(); return volver();
+  } });
+  modal(r ? 'Editar regla' : 'Nueva regla', el('div', {}, field('Palabra del comercio', palabra), field('Categoría', cat),
+    el('div', { class: 'hint' }, 'Se escribe sin tildes y en minúsculas. Vale para los próximos resúmenes y para "Aplicar a sin clasificar".')), botones);
 }
 
 // ============ Arranque ============
